@@ -13,13 +13,6 @@ def ink_geometry():
     arrays = {name: np.asarray(data[key], dtype=dtype) for name, key, dtype in (
         ('cells', 'cells_local_m', float), ('vertices', 'vertices_xy_m', float),
         ('triangles', 'triangles', np.int32), ('owners', 'triangle_cells', np.int32))}
-    cells, vertices, triangles, owners = (arrays[k] for k in ('cells', 'vertices', 'triangles', 'owners'))
-    if (cells.ndim != 2 or cells.shape[1] != 3 or vertices.ndim != 2 or vertices.shape[1] != 2
-            or triangles.ndim != 2 or triangles.shape[1] != 3 or len(owners) != len(triangles)
-            or not np.isfinite(cells).all() or not np.isfinite(vertices).all()
-            or triangles.min() < 0 or triangles.max() >= len(vertices)
-            or set(owners) != set(range(len(cells)))):
-        raise ValueError('Invalid whiteboard ink cells or outline triangles')
     for array in arrays.values():
         array.flags.writeable = False
     return dict(text=data['text'], **arrays)
@@ -39,22 +32,21 @@ def _material(stage, path, color, roughness, metallic=0., clearcoat=0.):
 
 
 def _beveled_rail(stage, path, lo, hi, axis):
+    import trimesh
     from pxr import UsdGeom, Vt
     cross_axis = 1-axis
     a, b, z0, z1 = lo[cross_axis], hi[cross_axis], lo[2], hi[2]
     bevel = min(.0008, (b-a)/4, (z1-z0)/4)
     outline = [(a+bevel,z0),(b-bevel,z0),(b,z0+bevel),(b,z1-bevel),
                (b-bevel,z1),(a+bevel,z1),(a,z1-bevel),(a,z0+bevel)]
-    points = []
-    for end in (lo[axis], hi[axis]):
-        for cross, height in outline:
-            p = [0.,0.,height];p[axis],p[cross_axis] = end,cross;points.append(p)
-    faces = [list(reversed(range(8))), list(range(8,16))]
-    faces.extend([[i,(i+1)%8,(i+1)%8+8,i+8] for i in range(8)])
+    geometry = trimesh.creation.extrude_triangulation(
+        outline, trimesh.util.triangle_fans_to_faces([np.arange(len(outline))]), hi[axis]-lo[axis])
+    points = geometry.vertices[:, [2, 0, 1] if axis == 0 else [0, 2, 1]]
+    points[:, axis] += lo[axis]
     mesh = UsdGeom.Mesh.Define(stage, path)
     mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(np.asarray(points,dtype=np.float32)))
-    mesh.CreateFaceVertexCountsAttr([len(f) for f in faces])
-    mesh.CreateFaceVertexIndicesAttr([i for face in faces for i in face])
+    mesh.CreateFaceVertexCountsAttr([3]*len(geometry.faces))
+    mesh.CreateFaceVertexIndicesAttr(geometry.faces.reshape(-1).tolist())
     mesh.CreateSubdivisionSchemeAttr('none')
     mesh.CreateDoubleSidedAttr(True)
     return mesh
@@ -90,7 +82,7 @@ def configure_whiteboard_visuals(stage, root):
 
 def draw_ink(mesh, config, dirty, position, rotation):
     """Clip continuous glyph outlines by cells cleared through native loaded sliding."""
-    from pxr import UsdGeom, UsdShade, Vt
+    from pxr import UsdShade, Vt
     data = ink_geometry()
     triangles = data['triangles'][dirty[data['owners']]]
     local = np.column_stack((data['vertices'],

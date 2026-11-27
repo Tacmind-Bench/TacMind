@@ -1,13 +1,13 @@
-"""Serialized CLS-token policy contract and validators; no model or CLI imports."""
+"""Serialized tactile policy contract and validators; no model or CLI imports."""
 
 import numpy as np
 
 from tacmind0.constants.robot import ActionMode, RobotStateDesc
-from tacmind0.constants.tactile import TACTILE_TOKEN_ID
 
 CONTRACT = {
-    "version": 2,
-    "source": "marker",
+    "version": 4,
+    "source": "deformation",
+    "tactile_input": "fots-deformation-arrows-v1",
     "color": "bgr",
     "history_size": 8,
     "history_stride": 5,
@@ -17,8 +17,8 @@ CONTRACT = {
     "readout": "cls",
     "streaming": False,
     "vision_views": ["agentview", "wrist"],
-    "fusion": "cls_token",
-    "token_id": TACTILE_TOKEN_ID,
+    "fusion": "vision_film",
+    "film": {"hidden_dim": 384, "activation": "silu", "identity_init": True},
     "visual_augmentation": {
         "agentview": "none",
         "wrist": "none",
@@ -51,6 +51,14 @@ def validate_visual_augmentation(value: dict) -> None:
 
 def validate_contract(contract: dict) -> None:
     """Validate the dimensions and options used by action and image transforms."""
+    if contract.get("action_encoding") is not None:
+        raise ValueError("Unsupported TacMind-0 checkpoint action encoding")
+    if contract.get('tactile_input') != CONTRACT['tactile_input'] or contract.get('source') != 'deformation':
+        raise ValueError('TacMind-0 requires Deformation over tactile RGB')
+    if contract.get("fusion") != "vision_film":
+        raise ValueError("TacMind-0 requires vision_film; initialize from the OpenDM base")
+    if contract.get("film") != CONTRACT["film"]:
+        raise ValueError("TacMind-0 vision_film requires the TacDream FiLM contract")
     if contract.get("output_action_dim") != 8:
         raise ValueError("TacMind-0 requires eight action dimensions")
     descriptors = contract.get("state_desc")

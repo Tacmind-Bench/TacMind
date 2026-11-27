@@ -1,6 +1,5 @@
 {
   "task_suite_name": "tac_precision",
-  "total_tasks": 6,
   "tasks": [
     {
       "task_id": 0,
@@ -345,7 +344,10 @@
               0.18
             ]
           ],
-          "jitter": 0.012
+          "jitter": [
+            0.012,
+            0.012
+          ]
         }
       ],
       "obj_of_interest": [
@@ -365,9 +367,6 @@
           "xy_threshold": 0.005,
           "height_threshold": 0.008,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             0.02373,
             0.0,
@@ -388,7 +387,6 @@
         }
       ],
       "background": "brown_photostudio/brown_photostudio.hdr",
-      "source_task_id": 71,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -404,7 +402,7 @@
       "episode_config": {
         "expert_family": "tube",
         "sensor_profile": "gsmini",
-        "expert_variant": 0
+        "post_release_settle": true
       }
     },
     {
@@ -750,7 +748,10 @@
               0.18
             ]
           ],
-          "jitter": 0.012
+          "jitter": [
+            0.012,
+            0.012
+          ]
         }
       ],
       "obj_of_interest": [
@@ -770,8 +771,6 @@
           "xy_threshold": 0.003,
           "height_threshold": 0.005,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
             -0.002,
             0,
@@ -786,7 +785,6 @@
         }
       ],
       "background": "hotel_room_4k/hotel_room_4k.hdr",
-      "source_task_id": 59,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -802,7 +800,7 @@
       "episode_config": {
         "expert_family": "key",
         "sensor_profile": "gsmini",
-        "expert_variant": 12
+        "post_release_settle": false
       }
     },
     {
@@ -1171,8 +1169,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
             0.0,
             0.0,
@@ -1181,7 +1177,6 @@
         }
       ],
       "background": "aircraft_workshop_01_2k/aircraft_workshop_01_2k.hdr",
-      "source_task_id": 47,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -1197,7 +1192,7 @@
       "episode_config": {
         "expert_family": "hdmi",
         "sensor_profile": "gsmini",
-        "expert_variant": 24
+        "post_release_settle": false
       }
     },
     {
@@ -1472,7 +1467,10 @@
               0.188
             ]
           ],
-          "jitter": 0.0156
+          "jitter": [
+            0.0156,
+            0.0156
+          ]
         }
       ],
       "obj_of_interest": [
@@ -1492,9 +1490,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             -0.0451481,
             0.0,
@@ -1509,7 +1504,6 @@
         }
       ],
       "background": "industrial_pipe_and_valve_01_2k/industrial_pipe_and_valve_01_2k.hdr",
-      "source_task_id": 35,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -1524,8 +1518,13 @@
       "sensor_profile": "gsmini",
       "episode_config": {
         "expert_family": "gear",
+        "gsmini_camera_near_m": 0.02,
+        "held_payload_solver_iterations": {
+          "position": 128,
+          "velocity": 4
+        },
         "sensor_profile": "gsmini",
-        "expert_variant": 36
+        "post_release_settle": true
       },
       "randomization_groups": {}
     },
@@ -1556,15 +1555,12 @@
             -0.001,
             0.004
           ],
-          "enable_force_threshold": "False",
-          "require_contact": false,
           "target_local_offset": [
             -0.00475,
             0.003406,
             0.00916
           ],
           "axis_alignment_threshold": 0.98,
-          "orientation_quat_threshold": 0.98,
           "expected_object_local_quat_format": "wxyz",
           "expected_object_local_quat": [
             0,
@@ -1573,11 +1569,6 @@
             0.99270634
           ],
           "alignment_axis": [
-            0,
-            0,
-            1
-          ],
-          "target_alignment_axis": [
             0,
             0,
             1
@@ -1723,35 +1714,33 @@
       "reset_contract": {
         "mode": "in_hand",
         "object": "power_plug_1",
-        "fingertip_height": 0.15,
-        "replay_seed_reset_only": false,
-        "tac_gripper_center_correction": 0.055,
-        "grasp_center_local_xy": [
-          0.01715,
-          0
-        ],
-        "plug_length": 0.05,
-        "socket_height": 0.028,
-        "in_hand_buffer": 1.0,
-        "clearance_fixture": "power_socket_1",
-        "clearance_margin_m": 0.005,
-        "initial_spawn_z": 0.5,
-        "rotation_noise": [
-          0,
-          0,
-          0
-        ],
+        "fingertip_height": 0.22,
         "source_gripper_joint_pos": 0.012,
-        "gripper_joint_pos": 0.019
+        "gripper_joint_pos": 0.019,
+        "grasp_point_local": [
+          0.01715,
+          0,
+          0.1
+        ],
+        "in_hand_object_local_quat_wxyz": [
+          0.0,
+          0.0,
+          1.0,
+          0.0
+        ]
       },
       "background": "home_office/home_office.exr",
-      "source_task_id": 5,
       "source_group": "precision_family",
       "sensor_profile": "gsmini",
       "episode_config": {
         "expert_family": "tactile_insertion",
+        "gsmini_camera_near_m": 0.02,
+        "held_payload_solver_iterations": {
+          "position": 64,
+          "velocity": 4
+        },
         "sensor_profile": "gsmini",
-        "expert_variant": 51
+        "post_release_settle": true
       }
     },
     {
@@ -1781,9 +1770,6 @@
             -0.008,
             0.004
           ],
-          "enable_force_threshold": "True",
-          "require_contact": true,
-          "force_threshold": 0.25,
           "target_local_offset": [
             0,
             0,
@@ -1791,11 +1777,6 @@
           ],
           "axis_alignment_threshold": 0.9,
           "alignment_axis": [
-            0,
-            0,
-            1
-          ],
-          "target_alignment_axis": [
             0,
             0,
             1
@@ -1960,16 +1941,25 @@
           0.07
         ],
         "source_gripper_joint_pos": 0.0185,
-        "gripper_joint_pos": 0.013
+        "gripper_joint_pos": 0.013,
+        "in_hand_object_local_quat_wxyz": [
+          0.0,
+          0.0,
+          1.0,
+          0.0
+        ]
       },
       "background": "home_office/home_office.exr",
-      "source_task_id": 4,
       "source_group": "precision_family",
       "sensor_profile": "gsmini",
       "episode_config": {
         "expert_family": "tactile_threading",
+        "gsmini_camera_near_m": 0.022,
+        "gsmini_housing_rest_offsets_m": {
+          "plate": 0.001
+        },
         "sensor_profile": "gsmini",
-        "expert_variant": 52
+        "post_release_settle": true
       }
     }
   ],

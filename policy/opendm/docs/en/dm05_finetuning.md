@@ -1,6 +1,6 @@
 # DM05 SFT and Validation Guide
 
-This guide shows how to run a complete DM05 SFT workflow in OpenDM. Start with the built-in `assets/demo` data and `playground/dm05_sft_demo.py`, then replace the dataset configuration with your own robot data when the pipeline is verified.
+This guide shows how to run a complete DM05 SFT workflow in OpenDM. Use the optional upstream demo data with `playground/dm05_sft_demo.py`, then replace the dataset configuration with your own robot data once the pipeline is verified.
 
 ## 1. Prepare the Base Model
 
@@ -22,12 +22,18 @@ OpenDM provides `playground/dm05_sft_demo.py` as a ready-to-run SFT entry. It is
 - `num_train_steps`: `50000`
 - `chunk_size`: inherited from the DM05 default, `50`
 
-The built-in demo dataset is registered in `opendm/dataset/demo.py` and uses:
+To run the demo, fetch its JSONL and images from the pinned upstream OpenDM revision. Run from the OpenDM directory.
+
+```bash
+curl -fL https://codeload.github.com/dexmal/opendm/tar.gz/fe1ed79a22d81cc1bfbeb2b4418bbb79fc75fc50 | \
+  tar -xz --strip-components=1 --wildcards '*/assets/demo/episode0.jsonl' '*/assets/demo/images/*'
+```
+
+The `demo` dataset registered in `opendm/dataset/demo.py` uses this layout.
 
 ```text
 assets/demo/
 ├── episode0.jsonl
-├── index_cache.json
 └── images/episode0/...
 ```
 

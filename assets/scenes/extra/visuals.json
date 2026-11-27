@@ -722,16 +722,6 @@
     "0": {
       "background": "extra_reading_room_2k/extra_reading_room_2k.hdr",
       "background_reason": "Domestic storage in a furnished reading/work room",
-      "object_poses": {
-        "mechanism": {
-          "initial_position": [
-            -0.23,
-            -0.0813,
-            0.574
-          ],
-          "initial_yaw_rad": 1.0471975511965976
-        }
-      },
       "materials": {
         "mechanism": {
           "default": "enamel",
@@ -748,16 +738,6 @@
     "1": {
       "background": "hotel_room_4k/hotel_room_4k.hdr",
       "background_reason": "Interior cabinet door in a furnished room",
-      "object_poses": {
-        "mechanism": {
-          "initial_position": [
-            -0.18,
-            -0.06,
-            0.574
-          ],
-          "initial_yaw_rad": 1.0471975511965976
-        }
-      },
       "materials": {
         "mechanism": {
           "default": "enamel",
@@ -774,7 +754,6 @@
     "2": {
       "background": "industrial_pipe_and_valve_01_2k/industrial_pipe_and_valve_01_2k.hdr",
       "background_reason": "Industrial valve maintenance",
-      "object_poses": {},
       "materials": {
         "mechanism": {
           "default": "enamel",
@@ -788,7 +767,6 @@
     "3": {
       "background": "machine_shop_01_4k/machine_shop_01_4k.hdr",
       "background_reason": "Machine-control pushbutton test station",
-      "object_poses": {},
       "materials": {
         "mechanism": {
           "default": "enamel",
@@ -803,7 +781,6 @@
     "4": {
       "background": "extra_aircraft_workshop_01_2k/extra_aircraft_workshop_01_2k.hdr",
       "background_reason": "Workshop mechanical switch station",
-      "object_poses": {},
       "materials": {
         "mechanism": {
           "default": "enamel",
@@ -817,7 +794,6 @@
     "5": {
       "background": "garage_2k/garage_2k.hdr",
       "background_reason": "Friction-fit service cap at a maintenance bench",
-      "object_poses": {},
       "materials": {
         "mechanism": {
           "default": "enamel",
@@ -837,15 +813,6 @@
     "6": {
       "background": "art_studio_2k/art_studio_2k.hdr",
       "background_reason": "Contour tracing at an instrument workbench",
-      "object_poses": {
-        "mechanism": {
-          "initial_position": [
-            0.015,
-            0,
-            0.4202
-          ]
-        }
-      },
       "materials": {
         "mechanism": {
           "default": "steel",
@@ -858,7 +825,6 @@
     "7": {
       "background": "photo_studio_broadway_hall_2k/photo_studio_broadway_hall_2k.hdr",
       "background_reason": "Supported pivot measurement on a controlled studio tabletop",
-      "object_poses": {},
       "materials": {
         "mechanism": {
           "default": "green",
@@ -873,71 +839,6 @@
     "8": {
       "background": "boma_2k/boma_2k.hdr",
       "background_reason": "Food preparation in a naturally lit cafe interior",
-      "object_poses": {
-        "piece_0": {
-          "initial_position": [
-            -0.17440984042665703,
-            -0.01137815239499597,
-            0.47407538199452226
-          ]
-        },
-        "piece_1": {
-          "initial_position": [
-            -0.14304663823160604,
-            0.03333288237420178,
-            0.47481511659709436
-          ]
-        },
-        "piece_2": {
-          "initial_position": [
-            -0.10926590563762649,
-            0.04743336198723252,
-            0.4733671455919854
-          ]
-        },
-        "piece_3": {
-          "initial_position": [
-            -0.07758468324755202,
-            0.047618358600871845,
-            0.47139864089494765
-          ]
-        },
-        "mechanism": {
-          "initial_position": [
-            -0.04502080514219904,
-            0.03868704495582267,
-            0.47071493519026003
-          ]
-        },
-        "piece_5": {
-          "initial_position": [
-            -0.012502255558367162,
-            0.02534819248413501,
-            0.4708097700309725
-          ]
-        },
-        "piece_6": {
-          "initial_position": [
-            0.01895584577734101,
-            0.00747705917588055,
-            0.4723168711189706
-          ]
-        },
-        "piece_7": {
-          "initial_position": [
-            0.05379542542116422,
-            -0.01859828718511169,
-            0.4742063381125252
-          ]
-        },
-        "board": {
-          "initial_position": [
-            -0.09,
-            0,
-            0.4324
-          ]
-        }
-      },
       "materials": {
         "knife": {
           "default": "steel",
@@ -948,87 +849,11 @@
         "board": {
           "default": "bamboo"
         }
-      },
-      "reset_overrides": {
-        "arm_joint_positions": [
-          -0.174002,
-          0.008592,
-          0.0240063,
-          -2.3618934,
-          -0.0002959,
-          2.3704853,
-          0.7856088
-        ]
       }
     },
     "9": {
       "background": "blinds_2k/blinds_2k.hdr",
       "background_reason": "Vegetable preparation in a domestic kitchen with morning window light; a different lighting environment from the banana cafe task.",
-      "object_poses": {
-        "piece_0": {
-          "initial_position": [
-            -0.21128801359579097,
-            -0.004421794688873106,
-            0.475600125214229
-          ]
-        },
-        "piece_1": {
-          "initial_position": [
-            -0.17647274949584074,
-            0.0012056791153245514,
-            0.47474758726778654
-          ]
-        },
-        "piece_2": {
-          "initial_position": [
-            -0.14033388650245793,
-            0.0022271604767654034,
-            0.47431221726898354
-          ]
-        },
-        "piece_3": {
-          "initial_position": [
-            -0.10495416150081821,
-            0.003156129214206768,
-            0.4738041964665224
-          ]
-        },
-        "mechanism": {
-          "initial_position": [
-            -0.07081797337664854,
-            0.003076929389964731,
-            0.47261297687426457
-          ]
-        },
-        "piece_5": {
-          "initial_position": [
-            -0.0360593212410764,
-            0.004017296269904661,
-            0.4727252153596982
-          ]
-        },
-        "piece_6": {
-          "initial_position": [
-            -0.00020850401076556724,
-            0.002776654067152958,
-            0.47399188382021074
-          ]
-        },
-        "piece_7": {
-          "initial_position": [
-            0.03650131690207331,
-            -0.005222590763201222,
-            0.4761945962915292
-          ]
-        },
-        "board": {
-          "initial_position": [
-            -0.09,
-            0,
-            0.4324
-          ]
-        }
-      },
       "materials": {
         "knife": {
           "default": "steel",
@@ -1039,23 +864,11 @@
         "board": {
           "default": "bamboo"
         }
-      },
-      "reset_overrides": {
-        "arm_joint_positions": [
-          -0.174002,
-          0.008592,
-          0.0240063,
-          -2.3618934,
-          -0.0002959,
-          2.3704853,
-          0.7856088
-        ]
       }
     },
     "10": {
       "background": "small_hangar_01_4k/small_hangar_01_4k.hdr",
       "background_reason": "Low-contrast natural workshop light for a pale balsa handling specimen; large-window reflections retain fine grain.",
-      "object_poses": {},
       "materials": {
         "mechanism": {
           "default": "light_wood",
@@ -1066,11 +879,6 @@
     "11": {
       "background": "bush_restaurant_2k/bush_restaurant_2k.hdr",
       "background_reason": "Natural restaurant-table light for rolling a labeled food can; retain the original label and readable highlights.",
-      "object_poses": {
-        "mechanism": {
-          "initial_yaw_rad": 0.7853981633974483
-        }
-      },
       "materials": {
         "mechanism": {
           "default": null,
@@ -1085,11 +893,6 @@
     "12": {
       "background": "machine_shop_01_4k/machine_shop_01_4k.hdr",
       "background_reason": "Industrial machine-shop environment for machined steel gears and a coated fixture base.",
-      "object_poses": {
-        "mechanism": {
-          "initial_yaw_rad": 0.7853981633974483
-        }
-      },
       "materials": {
         "mechanism": {
           "default": "steel",
@@ -1105,14 +908,6 @@
     "13": {
       "background": "comfy_cafe_4k/comfy_cafe_4k.hdr",
       "background_reason": "Soft cafe lighting for lightweight polypropylene cup storage on a steel hook.",
-      "object_poses": {
-        "mechanism": {
-          "initial_yaw_rad": 1.2217304763960306
-        },
-        "hook": {
-          "initial_yaw_rad": 1.2217304763960306
-        }
-      },
       "materials": {
         "mechanism": {
           "default": "yellow",
@@ -1128,7 +923,6 @@
     "14": {
       "background": "tv_studio_4k/tv_studio_4k.hdr",
       "background_reason": "Controlled artificial studio light shows the balsa contact strips during measured axial slip.",
-      "object_poses": {},
       "materials": {
         "mechanism": {
           "default": "yellow",
@@ -1139,7 +933,6 @@
     "15": {
       "background": "extra_aircraft_workshop_01_2k/extra_aircraft_workshop_01_2k.hdr",
       "background_reason": "Assembly inspection workspace for controlled polymer-rod placement, distinct from the slip task studio.",
-      "object_poses": {},
       "materials": {
         "mechanism": {
           "default": "black",
@@ -1154,7 +947,6 @@
     "16": {
       "background": "garage_2k/garage_2k.hdr",
       "background_reason": "Garage service bench for a mechanical access latch, rather than the rod-placement workshop.",
-      "object_poses": {},
       "materials": {
         "mechanism": {
           "default": "steel",
@@ -1168,7 +960,6 @@
     "17": {
       "background": "photo_studio_broadway_hall_2k/photo_studio_broadway_hall_2k.hdr",
       "background_reason": "Broad diffuse inspection lighting for machined metal; distinct from the latch garage.",
-      "object_poses": {},
       "materials": {
         "mechanism": {
           "default": "steel",
@@ -1196,19 +987,16 @@
     "18": {
       "background": "extra_aircraft_workshop_01_2k/extra_aircraft_workshop_01_2k.hdr",
       "background_reason": "Assembly bench lighting for RAM insertion. Authored board, package and aluminium appearance retained.",
-      "object_poses": {},
       "materials": {}
     },
     "19": {
       "background": "extra_reading_room_2k/extra_reading_room_2k.hdr",
       "background_reason": "CC0 indoor illumination makes glaze, blue floral decoration, and dirt visible.",
-      "object_poses": {},
       "materials": {}
     },
     "20": {
       "background": "extra_reading_room_2k/extra_reading_room_2k.hdr",
       "background_reason": "CC0 indoor work surface illumination; readable marks and specular bottle surface.",
-      "object_poses": {},
       "materials": {}
     }
   },

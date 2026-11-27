@@ -17,8 +17,11 @@ class BaseTrainerConfig:
     logging_steps: int = 1
     dataloader_num_workers: int = 4
     dataloader_persistent_workers: bool = True
-    dataloader_prefetch_factor: int = 2
-    model_max_length: int = 1024
+    dataloader_prefetch_factor: int | None = 2
+    model_max_length: int | None = 1024
+    pad_to_multiple_of: int | None = None
+    ddp_bucket_cap_mb: int | None = None
+    ddp_gradient_as_bucket_view: bool = False
     bf16: bool = True
     tf32: bool = True
     lr_scheduler_type: str = "cosine_with_min_lr"

@@ -6,16 +6,18 @@ from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 
-from benchmark.tasks.success import TaskSuccessMonitor, verify_task_success
-from benchmark.catalog import get_task, candidate_names as _candidate_names
-from benchmark.expert.capabilities import REUSABLE_GSMINI_TASK_IDS, supported_task_ids
-from benchmark.backends.gsmini.environment import GSminiCollectionSession, _align_grasp_point_to_pads, initialize_task_environment, _make_env_cfg, reset_tabletop_task
+from benchmark.tasks.success import GoalNotReached, TaskSuccessMonitor, minimum_retrieval_distance, verify_task_success
+from benchmark.catalog import candidate_names as _candidate_names, get_task, is_tabletop_task, recognition_goal
+from benchmark.backends.gsmini.environment import (
+    GSminiCollectionSession, _align_grasp_point_to_pads, _make_env_cfg, initialize_task_environment,
+)
+from benchmark.backends.gsmini.episode import prepare_tabletop_episode
 from benchmark.backends.gsmini import geometry
-from benchmark.backends.gsmini.execution import settle_scene as _settle_scene
-from benchmark.backends.gsmini.motion import _attach_payload_for_planning, _check_grasp_motion, _create_motion_planner, _gripper_opening, _make_pose_controller, _move, _move_object_pose, _open_gripper, _tcp_object_pose, _servo_hand_pose
-from benchmark.backends.gsmini.recording import _finish_episode, _prepare_output_path, _prepare_recording_step, _record_tactile_observations, _start_episode
-
-TASK_IDS = supported_task_ids("recog", "gsmini")
+from benchmark.backends.gsmini.motion import (
+    _attach_payload_for_planning, _gripper_opening, _make_pose_controller, _move,
+    _move_object_pose, _open_gripper, _servo_hand_pose, _tcp_object_pose, collection_motion_planner,
+)
+from benchmark.backends.gsmini.recording import _start_episode
 
 
 def _search_order(candidate_count: int, seed: int):
@@ -26,17 +28,22 @@ def _search_order(candidate_count: int, seed: int):
     return random.Random(f"tac_blind/search/{seed}").sample(range(candidate_count), candidate_count)
 
 
-def _comparison_search_route(order, centers, target_slot, start):
-    """Visit every candidate, ending at the teacher target to retain its grasp."""
-    from itertools import permutations
-    import math
+def _hold_fuse(env, app, planner, action):
+    """Lift the candidate clear of its support and keep it grasped for half a second."""
+    from benchmark.backends.gsmini.execution import verify_grasp
 
-    others = [slot for slot in order if slot != target_slot]
-    def distance(route):
-        points = [start, *(centers[slot] for slot in route), centers[target_slot]]
-        return sum(math.dist(a, b) for a, b in zip(points, points[1:]))
-    route = min(permutations(others), key=distance)
-    return [*route, target_slot]
+    frame = env.scene["ee_frame"].data
+    seated = frame.target_pos_w[:, 0].clone()
+    quaternion = frame.target_quat_w[0, 0].tolist()
+    initial_z = env.scene["object"].data.root_pos_w[:, 2].clone()
+    raised = seated.clone()
+    raised[:, 2] += 0.015
+    _move(env, app, planner, action, raised, "probe_lift", quaternion=quaternion,
+          allow_gripper_contact=True)
+    verify_grasp(env, app, action, initial_z, min_height=0.0075, max_distance=0.10,
+                 min_opening=0.01, seconds=0.5)
+    _move(env, app, planner, action, seated, "probe_lower", quaternion=quaternion,
+          allow_gripper_contact=True)
 
 
 @contextmanager
@@ -53,48 +60,49 @@ def _candidate_binding(env, name: str, target_name: str):
         objects["object"], objects[name] = objects[name], objects["object"]
 
 
-def _search_until_match(order, probe, release, *, inspect_all=False):
+def _search_until_match(order, probe, release):
     """Keep rejected contacts in the trajectory before testing the next slot."""
-    matched = None
-    for index, slot in enumerate(order):
+    for slot in order:
         if probe(slot):
-            if not inspect_all:
-                return slot
-            if matched is not None:
-                raise RuntimeError("Recog search recognized multiple targets")
-            matched = slot
-            # All candidates have now been inspected. Keep this valid grasp
-            # instead of releasing the selected last candidate and probing it again.
-            if index == len(order) - 1:
-                return matched
+            return slot
         release()
-    if matched is not None:
-        return matched
     raise RuntimeError("Recog search exhausted candidates without recognizing the target")
 
 
 def _search_by_score(order, probe, release):
-    """Compare contact measurements from all candidates, without identity labels."""
+    """Measure every candidate and leave the highest-scoring one in the gripper."""
     import math
 
     scores = {}
     for slot in order:
+        if scores:
+            release()
         value = float(probe(slot))
         if not math.isfinite(value):
             raise RuntimeError("Recog search received an invalid tactile measurement")
         scores[slot] = value
-        release()
     if len(scores) < 2:
         raise RuntimeError("Recog comparison requires at least two contact measurements")
-    return max(scores, key=scores.get)
+    best = max(scores, key=scores.get)
+    if best != slot:
+        release()
+        probe(best)
+    return best
 
 
-def _verify_candidate_contact(forces):
-    """A missed grasp is an execution failure, never a negative identity label."""
+def _has_candidate_contact(forces, min_force_n):
+    """Check both contact forces, rejecting invalid sensor readings."""
     import torch
 
-    if not torch.isfinite(forces).all() or not (forces.norm(dim=-1) > 0.0).all():
-        raise RuntimeError(f"Recog search lacks bilateral contact: {forces.tolist()}")
+    if not torch.isfinite(forces).all():
+        raise RuntimeError(f"Recog search received non-finite contact forces: {forces.tolist()}")
+    return (forces.norm(dim=-1) > min_force_n).all()
+
+
+def _verify_candidate_contact(forces, *, min_force_n=0.0):
+    """A missed grasp is an execution failure, never a negative identity label."""
+    if not _has_candidate_contact(forces, min_force_n):
+        raise GoalNotReached(f"Recog search lacks bilateral contact above {min_force_n:g} N: {forces.tolist()}")
 
 
 def _configure_search_recording(env, candidates, slots):
@@ -102,7 +110,6 @@ def _configure_search_recording(env, candidates, slots):
     import torch
 
     env.search_slot, env.search_phase, env.search_match = -1, 0, -1
-    original_record_tactile = getattr(env, "record_tactile", None)
 
     def candidate_forces(slot):
         if slot < 0:
@@ -114,13 +121,12 @@ def _configure_search_recording(env, candidates, slots):
             for side in ("left", "right")])
 
     def record_search(episode):
-        _record_tactile_observations(env, episode, original_record_tactile)
         episode.add("search/slot", torch.tensor(env.search_slot))
         episode.add("search/phase", torch.tensor(env.search_phase))
         episode.add("search/post_contact_match", torch.tensor(env.search_match))
         episode.add("search/contact_force_w", candidate_forces(env.search_slot).detach())
 
-    env.record_tactile = record_search
+    env.record_task_observations = record_search
     return candidate_forces
 
 
@@ -130,10 +136,10 @@ def _release_search_candidate(env, app, planner, action, attempts, *, wait_open=
     from benchmark.backends.gsmini.execution import hold
 
     env.search_phase = 2
-    action[:, -1] = 1.0
     if wait_open:
         _open_gripper(env, app, action)
     else:
+        action[:, -1] = 1.0
         hold(env, app, action, 0.5)
     tcp = env.scene["ee_frame"].data
     retreat = tcp.target_pos_w[:, 0].clone()
@@ -157,25 +163,26 @@ def _placement_pose(env, task: dict, goal: dict):
     center_offset = Pose(
         torch.zeros_like(object_data.root_pos_w), object_data.root_quat_w,
     ).transform_points(local_center)
-    position = target_data.root_pos_w.clone() - center_offset
+    position = target_data.root_pos_w - center_offset
 
     relationship = goal["relationship"]
     if relationship == "retrieved_from":
         station = target_data.root_pos_w[0]
         robot = env.scene["robot"].data.root_pos_w[0]
-        away_from_station = station[:2] - robot[:2]
-        away_from_station /= torch.linalg.vector_norm(away_from_station).clamp_min(1e-6)
-        distance_range = goal["distance_range"]
-        position[0, :2] = station[:2] - away_from_station * min(
-            max(0.19, float(distance_range[0]) + 0.04), float(distance_range[1]) - 0.04
-        ) - center_offset[0, :2]
-        support = geometry._collision_height(env, "Table", highest=True)
+        # Release beside the station so the descent leaves room at the folded elbow.
+        forward = station[:2] - robot[:2]
+        side = torch.stack((-forward[1], forward[0]))
+        side /= torch.linalg.vector_norm(side).clamp_min(1e-6)
+        reach = max(0.19, minimum_retrieval_distance(goal) + 0.04)
+        position[0, :2] = station[:2] + side * reach - center_offset[0, :2]
+        _, support = geometry._collision_z_bounds(env, "Table")
     elif relationship == "on":
-        support = geometry._collision_height(env, target_name, highest=True)
+        _, support = geometry._collision_z_bounds(env, target_name)
     elif relationship == "in":
         # Lower the held object into the container before release; settling is
         # still resolved by PhysX contact, not by moving it to the floor.
-        support = geometry._collision_height(env, target_name, highest=False) + 0.01
+        floor, _ = geometry._collision_z_bounds(env, target_name)
+        support = floor + 0.01
     else:
         raise ValueError(f"Unsupported TacRecog relationship: {relationship}")
 
@@ -184,7 +191,7 @@ def _placement_pose(env, task: dict, goal: dict):
 
 
 def _grasp_point(env, task: dict, *, support_clearance: float = 0.0):
-    """Pinch balls at the equator and caps slightly above the USD center."""
+    """Place the pinch at the object center with clearance for its support."""
     from curobo.types import Pose
 
     object_name = task["obj_of_interest"][0]
@@ -192,21 +199,24 @@ def _grasp_point(env, task: dict, *, support_clearance: float = 0.0):
     object_data = env.scene["object"].data
     point = Pose(object_data.root_pos_w, object_data.root_quat_w).transform_points(
         geometry._object_center_local(env, task).expand_as(object_data.root_pos_w))
-    if spec["type"].startswith("blind_cap_"):
+    # Sorting balls sit recessed in a tray, so the housing cannot reach their equator.
+    if spec["type"].startswith("blind_cap_") or task.get("reset_contract", {}).get("mode") == "ball_sorting":
         point[:, 2] += 0.008 * float(spec["scale"][2])
     elif spec["type"].startswith(("factory_nut_", "blind_service_token_", "blind_fuse_")):
         # Clear the support with the housing, accounting for the object's height.
-        minimum, maximum, _ = geometry._asset_geometry(spec["type"])
+        minimum, maximum = geometry._asset_geometry(spec["type"])
         half_height = (maximum[2] - minimum[2]) * float(spec["scale"][2]) / 2
         point[:, 2] += max(0.0, support_clearance - half_height)
     return point
 
 
-def _grasp_with_contact(env, app, action, task, *, grasp_height=0.0,
-                        contact_forces=None, quaternion=None, min_closing_seconds=0.5):
-    """Follow the live object center; stop closure at bilateral contact."""
+def _grasp_with_contact(env, app, action, task, *, support_clearance=0.0,
+                        contact_forces=None, quaternion=None, max_close_command_step=2.0,
+                        min_force_n=0.0):
+    """Follow the live object center and hold the command at the required bilateral load."""
     import math
     import torch
+    from benchmark.backends.gsmini.sensors import pad_centers_world
     from benchmark.backends.gsmini.workspace import grasp_poses
 
     controller = _make_pose_controller(env)
@@ -216,23 +226,19 @@ def _grasp_with_contact(env, app, action, task, *, grasp_height=0.0,
     previous_center = None
     velocity = torch.zeros_like(env.scene["object"].data.root_pos_w)
     required = math.ceil(0.5 / env.step_dt)
-    minimum = (required if contact_forces is None else
-               math.ceil(min_closing_seconds / env.step_dt))
+    close_step = min(2.0 / required, max_close_command_step)
     for _ in range(math.ceil(8.0 / env.step_dt)):
-        center = _grasp_point(env, task)
-        center[:, 2] += grasp_height
-        from benchmark.backends.gsmini.sensors import pad_centers_world
-
+        center = _grasp_point(env, task, support_clearance=support_clearance)
         midpoint = torch.stack(pad_centers_world(env)).mean(dim=0)
         center = _align_grasp_point_to_pads(env, center, midpoint)
         tcp = env.scene["ee_frame"].data.target_pos_w[:, 0]
         if torch.linalg.vector_norm(tcp - center, dim=-1).max() <= 0.001:
             closing = True
         if closing and contact_steps == 0:
-            action[:, -1] = (action[:, -1] - 2.0 / required).clamp(min=-1.0)
+            action[:, -1] = (action[:, -1] - close_step).clamp(min=-1.0)
         if previous_center is not None:
             velocity = 0.5 * velocity + 0.5 * (center - previous_center) / env.step_dt
-        previous_center = center.clone()
+        previous_center = center
         target = center.clone()
         target[:, :2] += 0.1 * velocity[:, :2]
         target[:, 2] = torch.maximum(center[:, 2], tcp[:, 2] - 0.005)
@@ -241,14 +247,13 @@ def _grasp_with_contact(env, app, action, task, *, grasp_height=0.0,
             closing_steps += 1
             if contact_forces is not None:
                 forces = contact_forces()
-                if not torch.isfinite(forces).all():
-                    _verify_candidate_contact(forces)
-                contact_steps = contact_steps + 1 if (forces.norm(dim=-1) > 0.0).all() else 0
-            if closing_steps >= minimum and (contact_forces is None or contact_steps >= 2):
+                contact_steps = contact_steps + 1 if _has_candidate_contact(forces, min_force_n) else 0
+            if closing_steps >= required and (contact_forces is None or contact_steps >= 2):
                 return
     if contact_forces is not None:
-        _verify_candidate_contact(contact_forces())
-    raise RuntimeError(
+        _verify_candidate_contact(contact_forces(), min_force_n=min_force_n)
+    failure = GoalNotReached if min_force_n > 0.0 else RuntimeError
+    raise failure(
         "Could not establish stable contact during physical grasp: "
         f"center={center.tolist()}, tcp={tcp.tolist()}, closing_steps={closing_steps}"
     )
@@ -256,51 +261,27 @@ def _grasp_with_contact(env, app, action, task, *, grasp_height=0.0,
 
 def run(app, seed: int, output: Path, task_id: int, *,
         session: GSminiCollectionSession | None = None):
-    if task_id not in TASK_IDS:
-        raise ValueError(f"Expert unavailable for TacRecog {task_id}; choose from {TASK_IDS}")
+    from benchmark.expert import tabletop
+
     task = get_task("tac_recog", task_id)
-    from benchmark.catalog import is_tabletop_task, tabletop_variant
     if is_tabletop_task(task):
-        from benchmark.expert.tabletop import run as collect_tabletop
-        return collect_tabletop(app, seed, output, tabletop_variant(task), session=session)
-    if session is not None and task_id not in REUSABLE_GSMINI_TASK_IDS["recog"]:
-        raise ValueError("Collection session is unavailable for this Recog task")
-    if session is not None and session.task_key != ("recog", task_id):
-        raise ValueError("Collection session cannot change tasks")
-    _prepare_output_path(output)
+        return tabletop.run(app, seed, output, task, suite="tac_recog", session=session)
     import math
     from curobo.types import Pose
-    from isaaclab.envs import ManagerBasedRLEnv
-    from benchmark.backends.gsmini.execution import configure_shutdown, execute_trajectory, hold, plan_grasp, settle_object, verify_grasp
+    from benchmark.backends.gsmini.execution import execute_trajectory, hold, plan_grasp, settle_object, verify_grasp
     from benchmark.backends.gsmini.workspace import read_collision_world, update_collision_world
 
-    object_name = task["obj_of_interest"][0]
-    goal = next(g for g in task["goals"] if g["ref_obj"] == object_name)
+    goal = recognition_goal(task)
+    object_name = goal["ref_obj"]
     target_name = goal["target"]
     other_names = tuple(name for name in task["objects"] if name != object_name)
-    tilted_grasp = task_id in (2, 3, 5, 6)
-    # Tilt 20 degrees to avoid the folded elbow limit at these low grasps.
-    grasp_options = ({"grasp_quaternion": (0.0, math.cos(math.pi / 18), 0.0, -math.sin(math.pi / 18))}
-                     if tilted_grasp else {})
-
-    class RecordingEnv(ManagerBasedRLEnv):
-        episode = None
-        grasp_reference = None
-        grasp_center_local = None
-        expert_success_monitor = None
-
-        def step(self, action):
-            _prepare_recording_step(self, action)
-            result = super().step(action)
-            if self.grasp_reference is not None:
-                _check_grasp_motion(self)
-            if self.expert_success_monitor is not None:
-                self.expert_success_monitor.update()
-            return result
+    # Tilt around the finger closing axis so the elbow clears the lowest tray slots.
+    half_tilt = math.radians({2: 30, 3: 20, 5: 20, 6: 30}.get(task_id, 0)) / 2
+    grasp_quaternion = (0.0, math.cos(half_tilt), 0.0, -math.sin(half_tilt))
 
     with ExitStack() as resources:
         fresh = session is None or session.env is None
-        env = RecordingEnv(cfg=_make_env_cfg(seed, task)) if fresh else session.env
+        env = tabletop.make_tabletop_recording_env(_make_env_cfg(seed, task)) if fresh else session.env
         env.compact_trajectory = True
         env.motion_tracking_wait_s = 1.0
         # Fuse search transfers hand control to another planned move or to the
@@ -310,54 +291,41 @@ def run(app, seed: int, output: Path, task_id: int, *,
         env.motion_insertion_tracking_tolerance_rad = 0.005 if task_id in (0, 1, 3, 5) else 0.10
         if fresh:
             initialize_task_environment(session.resources if session is not None else resources,
-                                       env, seed, configure_shutdown, task=task)
+                                       env, seed, task=task)
             if session is not None:
-                session.bind(env)
+                session.env = env
         else:
-            session.reset("recog", task_id, seed)
-        action = reset_tabletop_task(env, task, suite="tac_recog", seed=seed)
-        action[:, -1] = 1.0
-        _settle_scene(env, app, action, task)
+            session.reset(seed)
+        action, _ = prepare_tabletop_episode(env, app, task, seed)
 
         obstacles = ("Table", *other_names)
         world = read_collision_world(env, obstacles)
         object_world = read_collision_world(env, (*obstacles, object_name))
         planner_options = ({"trajectory_knots": 8 if task_id == 0 else 6}
                            if task_id in (0, 5) else {})
-        if session is not None:
-            planner = session.acquire_planner(env, seed, world, object_world, **planner_options)
-        else:
-            planner = resources.enter_context(
-                _create_motion_planner(env, seed, world, object_world, **planner_options))
-            planner.warmup(enable_graph=True, num_warmup_iterations=1)
+        planner = resources.enter_context(collection_motion_planner(
+            env, seed, world, object_world, session=session, **planner_options))
 
-        staged = _start_episode(resources, env, output, "tac_recog", task_id, seed, {
-            "search_policy": ("shortest all-candidate route ending at the privileged teacher target" if task_id == 5 else
-                              "independent seeded candidate permutation without replacement"),
+        _start_episode(resources, env, output, "tac_recog", seed, {
+            "search_policy": "independent seeded candidate permutation without replacement",
             "search_phases": {"0": "approach", "1": "contact", "2": "release",
                               "3": "accepted", "4": "transfer"},
-            "search_compare_all": task_id in (0, 5),
+            "search_compare_all": task_id == 0,
             "expert_target_source": (
                 "measured gripper width comparison" if task_id == 0 else
                 "post-contact task metadata teacher; not tactile-only recognition"),
         }, task=task)
 
         candidates = _candidate_names(task)
-        # Physical slot labels are independent of object identity. The fuse teacher
-        # uses identity only to retain the target after all six contact probes.
+        # Define slots by physical position before drawing the search permutation.
         def slot_position(name):
             with _candidate_binding(env, name, object_name):
                 probe_task = dict(task, obj_of_interest=[name])
                 return tuple(round(value, 3) for value in
                              _grasp_point(env, probe_task)[0, :2].tolist())
 
-        original_target = object_name
         slots = sorted(candidates, key=slot_position)
         order = _search_order(len(slots), seed)
-        if task_id == 5:
-            order = _comparison_search_route(
-                order, [slot_position(name)[:2] for name in slots], slots.index(original_target),
-                env.scene["ee_frame"].data.target_pos_w[0, 0, :2].tolist())
         candidate_forces = _configure_search_recording(env, candidates, slots)
         attempts = ExitStack()
         resources.callback(attempts.close)
@@ -366,7 +334,7 @@ def run(app, seed: int, output: Path, task_id: int, *,
         def probe(slot):
             nonlocal grasp
             name = slots[slot]
-            attempts.enter_context(_candidate_binding(env, name, original_target))
+            attempts.enter_context(_candidate_binding(env, name, object_name))
             probe_task = dict(task, obj_of_interest=[name])
             env.search_slot, env.search_phase, env.search_match = slot, 0, -1
             env.grasp_center_local = None
@@ -376,7 +344,8 @@ def run(app, seed: int, output: Path, task_id: int, *,
             center = _grasp_point(env, probe_task, support_clearance=(
                 0.017 if task_id in (0, 2, 5, 6) else 0.0))
             grasp = plan_grasp(env, planner, grasp_position=center, lift_offset=-0.12,
-                               approach_offset=-0.05 if task_id == 5 else -0.10, **grasp_options)
+                               approach_offset=-0.05 if task_id == 5 else -0.10,
+                               grasp_quaternion=grasp_quaternion)
             execute_trajectory(env, app, grasp, "approach", action,
                                settle_seconds=0.0,
                                tracking_wait_s=1.0,
@@ -386,9 +355,6 @@ def run(app, seed: int, output: Path, task_id: int, *,
                 _grasp_with_contact(env, app, action, probe_task,
                               contact_forces=lambda: candidate_forces(slot))
             else:
-                if task_id == 5 and name != object_name:
-                    # Pre-shape above the fuse; this opening still clears its body.
-                    action[:, -1] = 0.0
                 execute_trajectory(env, app, grasp, "grasp", action,
                                    settle_seconds=0.0,
                                    tracking_wait_s=1.0,
@@ -396,18 +362,16 @@ def run(app, seed: int, output: Path, task_id: int, *,
                                    # alignment and fresh bilateral target contact.
                                    max_tracking_error=0.005 if task_id == 5 else 0.0005)
                 if task_id in (0, 2, 3, 5, 6):
-                    height = (_grasp_point(env, probe_task, support_clearance=0.017)
-                              - _grasp_point(env, probe_task))[0, 2].item()
-                    _grasp_with_contact(env, app, action, probe_task, grasp_height=height,
-                                        min_closing_seconds=(0.1 if task_id == 5
-                                                             and name != object_name else 0.5),
+                    _grasp_with_contact(env, app, action, probe_task, support_clearance=0.017,
                                         contact_forces=lambda: candidate_forces(slot),
                                         quaternion=(env.scene["ee_frame"].data.target_quat_w[:, 0].clone()
-                                                    if tilted_grasp else None))
+                                                    if half_tilt else None))
                 else:
                     action[:, -1] = -1.0
                     hold(env, app, action, 0.5)
-            for _ in range(2):
+            if task_id == 5:
+                _hold_fuse(env, app, planner, action)
+            for _ in range(math.ceil(0.5 / env.step_dt) if task_id in (1, 4) else 2):
                 hold(env, app, action, env.step_dt)
                 forces = candidate_forces(slot)
                 try:
@@ -434,15 +398,11 @@ def run(app, seed: int, output: Path, task_id: int, *,
         release = partial(_release_search_candidate, env, app, planner, action, attempts,
                           wait_open=task_id != 7, retreat_height=0.05 if task_id == 5 else 0.12)
 
-        # Relative questions require comparison, including all six threaded fuses.
         if task_id == 0:
             selected = _search_by_score(order, probe, release)
-            probe(selected)
             env.search_match = 1
         else:
-            selected = _search_until_match(order, probe, release, inspect_all=task_id == 5)
-            if task_id == 5 and env.search_match != 1 and not probe(selected):
-                raise RuntimeError("Recog search could not reidentify the selected candidate")
+            selected = _search_until_match(order, probe, release)
         verification_task = task
         object_name = slots[selected]
         object_type = task["objects"][object_name]["type"]
@@ -453,11 +413,11 @@ def run(app, seed: int, output: Path, task_id: int, *,
             _grasp_with_contact(env, app, action, task)
         object_data = env.scene["object"].data
         center_local = geometry._object_center_local(env, task)
-        center_local_batch = center_local.expand_as(object_data.root_pos_w).clone()
+        center_local_batch = center_local.expand_as(object_data.root_pos_w)
         if object_type == "ball_class_golf":
             env.grasp_center_local = center_local_batch
         source_height = Pose(object_data.root_pos_w, object_data.root_quat_w).transform_points(
-            center_local_batch)[:, 2].clone()
+            center_local_batch)[:, 2]
         env.grasp_reference = _tcp_object_pose(env)
         if object_type == "ball_class_golf":
             lift = env.scene["ee_frame"].data.target_pos_w[:, 0].clone()
@@ -489,7 +449,7 @@ def run(app, seed: int, output: Path, task_id: int, *,
         update_collision_world(planner, read_collision_world(env, ("Table", *final_obstacles)))
         if task_id == 3:
             # Keep the housing above the cup rim; the released cap falls inside.
-            rim = geometry._collision_height(env, target_name, highest=True)
+            _, rim = geometry._collision_z_bounds(env, target_name)
             tcp = destination.multiply(env.grasp_reference.inverse())
             destination.position[:, 2] += (rim + 0.03 - tcp.position[:, 2]).clamp_min(0.0)
         _move_object_pose(
@@ -499,14 +459,13 @@ def run(app, seed: int, output: Path, task_id: int, *,
                             else None),
         )
         release_position = (Pose(object_data.root_pos_w, object_data.root_quat_w).transform_points(
-            center_local_batch).clone() if object_type == "ball_class_golf" else
+            center_local_batch) if object_type == "ball_class_golf" else
             object_data.root_pos_w.clone())
-        action[:, -1] = 1.0
         env.grasp_reference = None
         env.grasp_center_local = None
         _open_gripper(env, app, action, require_fully_open=False)
         env.expert_success_monitor = TaskSuccessMonitor(
-            env, verification_task, suite="tac_recog", backend="gsmini")
+            env, verification_task, suite="tac_recog")
         update_collision_world(planner, read_collision_world(env, ("Table", *other_names, object_name)))
         planner.attachment_manager.detach()
         tcp = env.scene["ee_frame"].data
@@ -528,6 +487,5 @@ def run(app, seed: int, output: Path, task_id: int, *,
                       object_center_local=center_local if object_type == "ball_class_golf" else None)
         attempts.close()
         verify_task_success(env, app, action, verification_task,
-                            suite="tac_recog", backend="gsmini", max_wait_seconds=30.0)
-        _finish_episode(env, output, staged)
+                            suite="tac_recog", max_wait_seconds=30.0)
         print(f"[SUCCESS] Saved {output}", flush=True)

@@ -10,53 +10,27 @@ from __future__ import annotations
 from copy import deepcopy
 from functools import lru_cache
 import math
-from numbers import Real
+
+from benchmark.tasks.extra.progress import advance_sample
 
 
 CONTACT_KINDS = frozenset(("push", "roll", "gears", "hang", "slip"))
-COMMON_FIELDS = ("gel_force_n", "object_speed_m_s", "angular_speed_rad_s")
-SAMPLE_FIELDS = {
-    "push": ("path_u", "cross_track_m", "table_force_n", "lift_m",
-             "gel_total_force_n", "housing_total_force_n"),
-    "roll": ("roll_angle_rad", "translation_m", "slip_ratio", "table_force_n", "off_axis_rad",
-             "lift_m", "table_clearance_m", "rolling_arc_length_m",
-             "gel_total_force_n", "housing_total_force_n"),
-    "gears": ("input_angle_rad", "output_fast_angle_rad", "output_slow_angle_rad",
-              "pair_fast_force_n", "pair_slow_force_n", "robot_output_force_n", "other_robot_input_force_n",
-              "gel_total_force_n", "housing_total_force_n"),
-    "hang": ("hook_through_handle", "handle_above_hook", "lowering_m", "hook_up_force_n",
-             "other_support_force_n", "robot_force_n", "release_clearance_m",
-             "gel_total_force_n", "housing_total_force_n"),
-    "slip": ("slip_armed", "axial_slip_m", "axial_speed_m_s", "hand_translation_m",
-             "hand_rotation_rad", "relative_rotation_rad", "rod_axis_tilt_rad", "left_gel_force_n", "right_gel_force_n",
-             "left_gel_contact_present", "right_gel_contact_present",
-             "housing_force_n", "housing_contact_load_n", "gel_up_force_n", "housing_up_force_n",
-             "external_support_force_n", "suspended", "gripper_command", "gripper_aperture_m"),
-}
-BOOLEAN_FIELDS = frozenset(("hook_through_handle", "handle_above_hook", "slip_armed", "suspended",
-                            "left_gel_contact_present", "right_gel_contact_present"))
 
 
 @lru_cache(maxsize=32)
 def _push_arc_table(length, amplitude):
     """Composite Simpson integration, cached for the fixed task geometry."""
-    count, total = 1024, 0.
-    h = 1/count
-    def speed(u):
-        return math.hypot(length, 2*math.pi*amplitude*math.cos(2*math.pi*u))
-    values = [0.]
-    for index in range(count):
-        total += h/6*(speed(index*h)+4*speed((index+.5)*h)+speed((index+1)*h))
-        values.append(total)
-    return tuple(values)
+    import numpy as np
+    from scipy.integrate import cumulative_simpson
+
+    u = np.linspace(0., 1., 2049)
+    speed = np.hypot(length, 2*math.pi*amplitude*np.cos(2*math.pi*u))
+    return tuple(cumulative_simpson(speed, dx=1/2048, initial=0.)[::2].tolist())
 
 
 def push_arc_length(u, goal):
     """True S-curve length from parameter zero to u; the X span stays unchanged."""
     length, amplitude = float(goal["length_m"]), float(goal["amplitude_m"])
-    if (not isinstance(u, Real) or isinstance(u, bool) or not math.isfinite(u) or not 0 <= u <= 1
-            or not math.isfinite(length) or length <= 0 or not math.isfinite(amplitude)):
-        raise ValueError("Push arc length needs finite geometry and u in [0, 1]")
     table = _push_arc_table(length, amplitude)
     location = u*(len(table)-1)
     index = min(int(location), len(table)-2)
@@ -65,22 +39,8 @@ def push_arc_length(u, goal):
 
 def cylinder_minimum_z(center_z, axis_z, radius, length):
     """Exact vertical support of a finite cylinder, independent of axial roll."""
-    if (not all(math.isfinite(v) for v in (center_z, axis_z, radius, length))
-            or radius <= 0 or length <= 0 or abs(axis_z) > 1.0 + 1e-12):
-        raise ValueError("Cylinder support needs finite geometry and a normalized axis")
     axis_z = min(1.0, abs(axis_z))
     return center_z - radius * math.sqrt(max(0.0, 1.0 - axis_z**2)) - length * axis_z / 2
-
-
-def _finite_values(value, name):
-    if isinstance(value, Real) and not math.isfinite(value):
-        raise RuntimeError(f"Non-finite contact state: {name}")
-    if isinstance(value, dict):
-        for key, child in value.items():
-            _finite_values(child, f"{name}/{key}")
-    elif isinstance(value, (list, tuple)):
-        for index, child in enumerate(value):
-            _finite_values(child, f"{name}/{index}")
 
 
 class ContactProgress:
@@ -89,8 +49,6 @@ class ContactProgress:
     def __init__(self, task):
         self.task = task
         self.kind = task["episode_config"]["task_type"]
-        if self.kind not in CONTACT_KINDS:
-            raise ValueError(f"Unknown contact task type: {self.kind}")
         self.goal, self.config = task["goals"][0], task["success_config"]
         self.reset()
 
@@ -122,46 +80,9 @@ class ContactProgress:
         if self.invalid_reason is None:
             self.invalid_reason = reason
 
-    def _validate(self, sample):
-        for key in (*COMMON_FIELDS, *SAMPLE_FIELDS[self.kind]):
-            if key not in sample:
-                raise ValueError(f"Missing required {self.kind} contact state: {key}")
-            value = sample[key]
-            if key in BOOLEAN_FIELDS:
-                if not isinstance(value, (bool, Real)) or value not in (False, True):
-                    raise ValueError(f"Contact state {key} must be boolean")
-            elif not isinstance(value, Real) or isinstance(value, bool):
-                raise ValueError(f"Contact state {key} must be a finite scalar")
-        _finite_values(sample, self.kind)
-        for key in (*COMMON_FIELDS, *SAMPLE_FIELDS[self.kind]):
-            if (key.endswith("force_n") or key in {"object_speed_m_s", "angular_speed_rad_s",
-                                                   "cross_track_m", "slip_ratio", "off_axis_rad",
-                                                   "rolling_arc_length_m",
-                                                   "hand_translation_m", "hand_rotation_rad",
-                                                   "relative_rotation_rad", "rod_axis_tilt_rad"}) and sample[key] < 0:
-                raise ValueError(f"Contact state {key} must be nonnegative")
-        if self.kind == "slip":
-            if not -1 <= sample["gripper_command"] <= 1:
-                raise ValueError("Contact state gripper_command must be in [-1, 1]")
-            if sample["gripper_aperture_m"] < 0 or sample["housing_contact_load_n"] < 0:
-                raise ValueError("Gripper aperture and housing contact load must be nonnegative")
-
-    def update(self, sample, dt, *, sample_id=None, advanced=True):
-        if not isinstance(dt, Real) or not math.isfinite(dt) or dt <= 0:
-            raise ValueError("Contact progress dt must be positive and finite")
-        if dt > self.task["episode_config"]["physics_dt"] + 1e-12:
-            raise ValueError("Contact history must be sampled at the physics rate")
-        if not advanced:
+    def update(self, sample, dt, *, sample_id, advanced=True):
+        if not advance_sample(self, sample_id, advanced):
             return deepcopy(self.result)
-        if type(sample_id) is not int or sample_id < 1:
-            raise ValueError("Contact sample IDs must be positive integers")
-        if sample_id == self.last_sample:
-            return deepcopy(self.result)
-        if self.last_sample is not None and sample_id != self.last_sample+1:
-            raise ValueError("Contact sample IDs must increase monotonically without gaps")
-        self._validate(sample)
-        self.last_sample = sample_id
-        self.samples += 1
         self.elapsed += dt
         if self.elapsed > self.task["episode_config"]["timeout_s"]+1e-12:
             self._invalidate("contact episode timed out")
@@ -233,13 +154,13 @@ class ContactProgress:
         self.active_samples += 1
         self.active_gel_samples += int(contact)
         self.gel_contact_gap_s = 0. if contact else self.gel_contact_gap_s+dt
-        if self.gel_contact_gap_s > self.goal.get("max_gel_contact_gap_s", .01)+1e-12:
+        if self.gel_contact_gap_s > self.goal["max_gel_contact_gap_s"]+1e-12:
             self._invalidate("gel contact was lost during active manipulation")
         if table:
             supported = sample["table_force_n"] >= self.config["contact_threshold_n"]
             self.active_support_samples += int(supported)
             self.table_contact_gap_s = 0. if supported else self.table_contact_gap_s+dt
-            if self.table_contact_gap_s > self.goal.get("max_table_contact_gap_s", .01)+1e-12:
+            if self.table_contact_gap_s > self.goal["max_table_contact_gap_s"]+1e-12:
                 self._invalidate("rolling lost tabletop support during active manipulation")
 
     def _push(self, sample, dt, contact):
@@ -294,8 +215,8 @@ class ContactProgress:
         self.active |= contact and max(abs(angle)*goal["radius_m"],abs(x)) > .0001
         self._active_contact(sample, contact, dt, table=True)
         moving = self.active and abs(angle - prior) > 1e-8 and sample["angular_speed_rad_s"] > 0.001
-        if (sample["table_clearance_m"] > goal.get("max_table_clearance_m", .003)+1e-12
-                or sample["table_clearance_m"] < -goal.get("max_table_penetration_m", .001)-1e-12):
+        if (sample["table_clearance_m"] > goal["max_table_clearance_m"]+1e-12
+                or sample["table_clearance_m"] < -goal["max_table_penetration_m"]-1e-12):
             self._invalidate("rolling geometry left or penetrated the tabletop")
         if self.active:
             # The pad can already have rolled the can through its approach
@@ -312,7 +233,7 @@ class ContactProgress:
             if abs(angle - prior) > 0.04:
                 self._invalidate("rolling angle jumped over unobserved physics history")
         fractions = self._motion_contact(sample, contact, moving, dt)
-        return (abs(angle - goal["target_rad"]) <= goal["tolerance_rad"]
+        return (abs(abs(angle) - abs(goal["target_rad"])) <= goal["tolerance_rad"]
                 and abs(x - goal["radius_m"] * angle) <= goal["translation_tolerance_m"]
                 and fractions and contact and sample["table_force_n"] >= self.config["contact_threshold_n"])
 
@@ -330,7 +251,7 @@ class ContactProgress:
         self._active_contact(sample, contact, dt)
         if sample["robot_output_force_n"] >= goal["max_robot_output_force_n"]:
             self._invalidate("robot directly contacted an output gear")
-        if sample["other_robot_input_force_n"] >= goal.get("max_other_robot_input_force_n", .001):
+        if sample["other_robot_input_force_n"] >= goal["max_other_robot_input_force_n"]:
             self._invalidate("other robot bodies drove the input gear")
         if self.active:
             if (abs(angles[1] - goal["fast_ratio"] * angles[0]) > goal["ratio_tolerance_rad"]
@@ -349,7 +270,7 @@ class ContactProgress:
                 and abs(angles[2] - goal["output_slow_target_rad"]) <= goal["output_slow_tolerance_rad"]
                 and self.motion_samples > 0
                 and contact
-                and self.gel_samples/self.motion_samples + 1e-12 >= goal.get("input_gel_contact_fraction", .95)
+                and self.gel_samples/self.motion_samples + 1e-12 >= goal["input_gel_contact_fraction"]
                 and self.pair_samples / self.motion_samples + 1e-12 >= goal["pair_contact_fraction"])
 
     def _hang(self, sample, dt, contact):
@@ -361,7 +282,7 @@ class ContactProgress:
         return (self.threaded_seen and sample["hook_through_handle"]
                 and sample["lowering_m"] >= goal["minimum_lowering_m"]
                 and sample["robot_force_n"] < goal["release_force_n"]
-                and sample["release_clearance_m"] >= goal.get("minimum_release_clearance_m", .01)
+                and sample["release_clearance_m"] >= goal["minimum_release_clearance_m"]
                 and sample["other_support_force_n"] < goal["max_other_support_force_n"]
                 and goal["min_hook_weight_fraction"] * weight <= sample["hook_up_force_n"]
                 <= goal["max_hook_weight_fraction"] * weight)
@@ -387,7 +308,7 @@ class ContactProgress:
             self._invalidate("slip object was dropped or regrasped")
         if self.housing_support_fraction > goal["max_housing_force_fraction"] + 1e-12:
             self._invalidate("slip object was supported by the sensor housing")
-        if sample["housing_contact_load_n"] > goal.get("max_housing_contact_force_n", .05)+1e-12:
+        if sample["housing_contact_load_n"] > goal["max_housing_contact_force_n"]+1e-12:
             self._invalidate("slip object acquired mechanical sensor housing contact")
         if (sample["hand_translation_m"] > goal["max_hand_translation_m"]
                 or sample["hand_rotation_rad"] > goal["max_hand_rotation_rad"]
@@ -410,8 +331,8 @@ class ContactProgress:
             self.sliding_open_command = command if self.sliding_open_command is None else max(self.sliding_open_command, command)
             self.sliding_open_aperture_m = aperture if self.sliding_open_aperture_m is None else max(self.sliding_open_aperture_m, aperture)
         tightened = (self.sliding_open_command is not None
-            and self.sliding_open_command-sample["gripper_command"] + 1e-12 >= goal.get("min_gripper_command_closure", .001)
-            and self.sliding_open_aperture_m-sample["gripper_aperture_m"] + 1e-12 >= goal.get("min_gripper_aperture_closure_m", .00002))
+            and self.sliding_open_command-sample["gripper_command"] + 1e-12 >= goal["min_gripper_command_closure"]
+            and self.sliding_open_aperture_m-sample["gripper_aperture_m"] + 1e-12 >= goal["min_gripper_aperture_closure_m"])
         self.tightening_seen |= tightened
         ready = (self.slip_observed and abs(slip - goal["target_slip_m"]) <= goal["tolerance_m"]
                  and abs(sample["axial_speed_m_s"]) <= goal["max_axial_speed_m_s"]

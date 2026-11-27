@@ -5,13 +5,12 @@ the gripper input is continuous in [-1, 1].
 """
 
 import isaaclab.utils.string as string_utils
-from isaaclab.managers import ActionTerm, EventTermCfg
+from isaaclab.managers import ActionTerm
 from isaaclab.envs.mdp.actions import BinaryJointPositionAction, BinaryJointPositionActionCfg
 from isaaclab.envs.mdp.actions.joint_actions import JointPositionAction
 from isaaclab.utils import configclass
 from isaaclab_tasks.manager_based.manipulation.lift.config.franka.joint_pos_env_cfg import FrankaCubeLiftEnvCfg
 
-from benchmark.backends.gsmini.workspace import ResetReachableObject
 from benchmark.catalog import ASSETS
 
 
@@ -28,20 +27,6 @@ def _pad_centers_world(env, links, local_centers):
         robot.data.body_quat_w.transpose(0, 1)[body_ids],
         offsets.unsqueeze(1).expand(-1, env.num_envs, -1))
     return list(centers.unbind(dim=0))
-
-
-def _lift_test_object_spawn_kwargs(rigid_props):
-    import isaaclab.sim as sim_utils
-
-    return {
-        "rigid_props": rigid_props.copy(),
-        "collision_props": sim_utils.CollisionPropertiesCfg(),
-        "mass_props": sim_utils.MassPropertiesCfg(density=1200.0),
-        "physics_material": sim_utils.RigidBodyMaterialCfg(
-            static_friction=0.5, dynamic_friction=0.5, restitution=0.0,
-        ),
-        "visual_material": sim_utils.PreviewSurfaceCfg(diffuse_color=(0.8, 0.2, 0.1)),
-    }
 
 
 class ContinuousGripperPositionAction(BinaryJointPositionAction):
@@ -85,6 +70,11 @@ class ContinuousGripperPositionActionCfg(BinaryJointPositionActionCfg):
 class GravityCompensatedJointPositionAction(JointPositionAction):
     """Add PhysX gravity feedforward at each physics step through the existing drives."""
 
+    @property
+    def position_limits(self):
+        """Physical joint bounds in the controller's resolved action order."""
+        return self._asset.data.joint_pos_limits[:, self._joint_ids]
+
     def position_actions(self, positions):
         """Invert this action term's resolved scale/offset in its resolved joint order."""
         return (positions - self._offset) / self._scale
@@ -106,12 +96,7 @@ class FrankaLiftEnvCfg(FrankaCubeLiftEnvCfg):
         # The bundled Grid asset is byte-identical to IsaacLab's online default.
         self.scene.plane.spawn.usd_path = str(
             ASSETS / 'objects/ground/default_ground.usd')
-        # The standalone lift example also uses local assets. GSmini and task
-        # builders replace these defaults with their own published robot/scene.
-        self.scene.robot.spawn.usd_path = str(
-            ASSETS / 'robots/Franka_gsmini/panda_arm_hand/panda_arm_hand.usd')
         self.scene.table.spawn.usd_path = str(ASSETS / "objects/seattle_lab_table/table_instanceable.usd")
-        self.scene.object.spawn.usd_path = str(ASSETS / "objects/dex_cube/dex_cube_instanceable.usd")
         frame = str(ASSETS / "objects/frame_prim/frame_prim.usd")
         self.scene.ee_frame.visualizer_cfg.markers["frame"].usd_path = frame
         self.commands.object_pose.goal_pose_visualizer_cfg.markers["frame"].usd_path = frame
@@ -127,9 +112,6 @@ class FrankaLiftEnvCfg(FrankaCubeLiftEnvCfg):
         )
         self.sim.render.rendering_mode = "quality"
         self.sim.render.antialiasing_mode = "DLAA"
-        self.events.reset_object_position = EventTermCfg(
-            func=ResetReachableObject, mode="reset", params={"margin": 0.05},
-        )
         # Fixed arm gains shared by collection and policy execution.
         for name in ("panda_shoulder", "panda_forearm"):
             self.scene.robot.actuators[name].stiffness = 800.0

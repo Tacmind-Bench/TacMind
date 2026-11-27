@@ -6,32 +6,24 @@ replica of the cited commercial latch or a calibrated hardware model.
 
 from copy import deepcopy
 import math
-from numbers import Real
 
 import numpy as np
 
+from benchmark.tasks.extra.contact_assets import tabletop_height
 from benchmark.tasks.extra.contact_runtime import ContactRuntime, rotation
-
-
-FIELDS = ('left_gel_force_n', 'right_gel_force_n', 'slide_m', 'depth_m',
-          'joint_speed', 'keeper_clearance_m', 'keeper_force_n',
-          'housing_contact_load_n', 'other_robot_force_n', 'robot_force_n',
-          'penetration_m', 'attachment_error_m', 'attachment_angle_rad',
-          'gel_compression_m', 'gel_thickness_m',
-          'release_clearance_m', 'object_speed_m_s', 'angular_speed_rad_s')
-SIGNED_FIELDS = frozenset(('slide_m', 'depth_m', 'keeper_clearance_m'))
+from benchmark.tasks.extra.progress import advance_sample
 
 
 class LatchProgress:
     """Depress at the start, traverse below a physical keeper, then release."""
 
     def __init__(self, task):
-        self.task, self.kind = task, 'press_slide'
+        self.task = task
         self.goal, self.config = task['goals'][0], task['success_config']
         self.reset()
 
     def reset(self):
-        self.samples = self.motion_samples = 0
+        self.samples = 0
         self.last_sample = None
         self.previous_slide = None
         self.elapsed = self.press_time = self.stable_time = self.gap = 0.
@@ -39,25 +31,9 @@ class LatchProgress:
         self.invalid_reason = None
         self.result = {'success': False, 'reason': 'press and slide sequence not observed'}
 
-    def update(self, sample, dt, *, sample_id=None, advanced=True):
-        if (isinstance(dt, bool) or not math.isfinite(dt)
-                or not 0 < dt <= self.task['episode_config']['physics_dt']+1e-12):
-            raise ValueError('Latch history requires positive physics-rate samples')
-        if not advanced:
+    def update(self, sample, dt, *, sample_id, advanced=True):
+        if not advance_sample(self, sample_id, advanced):
             return deepcopy(self.result)
-        if type(sample_id) is not int or sample_id < 1:
-            raise ValueError('Latch physics sample IDs must be positive integers')
-        if sample_id == self.last_sample:
-            return deepcopy(self.result)
-        if sample_id != self.samples+1:
-            raise ValueError('Latch physics sample IDs must be consecutive')
-        for key in FIELDS:
-            value = sample.get(key)
-            if (not isinstance(value, Real) or isinstance(value, bool) or not math.isfinite(value)
-                    or (key not in SIGNED_FIELDS and value < 0)):
-                raise ValueError(f'Missing or invalid latch metric: {key}')
-        self.last_sample = sample_id
-        self.samples += 1
         self.elapsed += dt
         g = self.goal
         two = min(sample['left_gel_force_n'], sample['right_gel_force_n']) >= self.config['contact_threshold_n']
@@ -84,7 +60,6 @@ class LatchProgress:
             self.press_time = self.press_time+dt if pressing else 0.
             self.pressed = self.press_time+1e-12 >= g['press_duration_s']
         if self.pressed:
-            self.motion_samples += int(not self.crossed)
             if not self.crossed:
                 self.gap = 0. if two else self.gap+dt
                 if self.gap > g['max_contact_gap_s']+1e-12:
@@ -133,13 +108,15 @@ class LatchRuntime(ContactRuntime):
     """Observe the two passive DOFs; never drive or teleport mechanism links."""
 
     def __init__(self, env):
-        self.env, self.kind = env, 'press_slide'
-        self.spec, self.goal = deepcopy(env.task['objects']['mechanism']), env.task['goals'][0]
+        super().__init__(env)
+        self.spec = deepcopy(self.spec)
         self.spec['view_bounds_local_m'] = [[-.01,-.012,-.077], [.018,.012,.009]]
-        self.geometry = {}
-        self.initialized = False
-        self.last_sample = {}
-        self._install_observer()
+        self._gel_thickness = None
+
+    def _extra_snapshot_tensors(self):
+        data = self.env.scene['latch_keeper'].data
+        return {'latch_keeper/normal': data.force_matrix_w[0],
+                'latch_keeper/tangent': data.friction_forces_w[0]}
 
     def _sample(self, dt):
         state = super()._sample(dt)
@@ -179,7 +156,7 @@ class LatchRuntime(ContactRuntime):
             sensor = self.env.scene[name]
             penetration = max(penetration, contact_penetration(sensor.contact_physx_view,
                 range(len(sensor.cfg.filter_prim_paths_expr)), self.env.cfg.sim.dt))
-        if not hasattr(self, '_gel_thickness'):
+        if self._gel_thickness is None:
             robot = self.env.scene['robot']
             pads = {robot.body_names.index('gelpad_'+side) for side in ('left','right')}
             self._gel_thickness = min(float(np.ptp(corners, axis=0).min())
@@ -248,20 +225,11 @@ def contact_penetration(view, indices, dt):
     return max(0., -minimum)
 
 
-def supported_reset_poses(env, poses):
+def supported_reset_poses(poses):
     """Base bottom is the authored collision plane z=0, above the native table."""
-    import omni.physx
     result = deepcopy(poses)
     p = result['mechanism']['position']
-    heights = []
-    def hit(item):
-        if '/Table/' in item.collision:
-            heights.append(float(item.position[2]))
-        return True
-    omni.physx.get_physx_scene_query_interface().raycast_all((p[0], p[1], 1.), (0., 0., -1.), 1., hit)
-    if not heights:
-        raise RuntimeError('No native tabletop beneath latch base')
-    p[2] = max(heights)+.0002
+    p[2] = tabletop_height(p, missing="No native tabletop beneath latch base") + .0002
     return result
 
 
@@ -286,7 +254,7 @@ def execute_latch(env, motion):
     quaternions = path_quaternions(env, path)
     env.action[:, -1] = 1.
     env.expert_phase = 0
-    _move(env, motion, *path[0], duration=2., quaternion=quaternions[0], converge=True, planned=True)
+    _move(env, motion, *path[0], quaternion=quaternions[0], planned=True)
     # Native scans reject the old side pinch: housing contact precedes useful
     # preload. Open a measured gap around the cap and press with both gel ends.
     env.action[:, -1] = -.73

@@ -16,9 +16,11 @@ def strict_policy_load(
     path: str | Path,
     *,
     dtype: torch.dtype = torch.bfloat16,
+    config: TacMind0Config | None = None,
     overrides: dict | None = None,
 ) -> TacMind0ForConditionalGeneration:
-    config = TacMind0Config.from_pretrained(path, local_files_only=True)
+    if config is None:
+        config = TacMind0Config.from_pretrained(path, local_files_only=True)
     if config.tactile_config is not None:
         validate_contract(config.tactile_config)
     for name, value in (overrides or {}).items():

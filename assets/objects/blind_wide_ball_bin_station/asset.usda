@@ -1,0 +1,96 @@
+#usda 1.0
+(
+    defaultPrim = "Bin"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "Bin" (
+    prepend references = @../blind_ball_bin_station/asset.usda@
+)
+{
+    # Widen each shell part about the bin origin, including its translation.
+    class "WideShellPart"
+    {
+        double3 xformOp:scale:bin = (1.25, 1.2, 1)
+        uniform token[] xformOpOrder = ["xformOp:scale:bin", "xformOp:translate"]
+    }
+
+    over "floor" (prepend inherits = </Bin/WideShellPart>) {}
+    over "wall_left" (prepend inherits = </Bin/WideShellPart>) {}
+    over "wall_right" (prepend inherits = </Bin/WideShellPart>) {}
+    over "wall_front" (prepend inherits = </Bin/WideShellPart>) {}
+    over "wall_back" (prepend inherits = </Bin/WideShellPart>) {}
+    over "divider_0" (prepend inherits = </Bin/WideShellPart>) {}
+    over "divider_1" (prepend inherits = </Bin/WideShellPart>) {}
+    over "divider_2" (prepend inherits = </Bin/WideShellPart>) {}
+
+    # Centre each original 30 mm cradle in its widened slot.
+    over "cradle0_xn"
+    {
+        double3 xformOp:translate = (-0.138, 0, 0.018)
+    }
+    over "cradle0_xp"
+    {
+        double3 xformOp:translate = (-0.102, 0, 0.018)
+    }
+    over "cradle0_yn"
+    {
+        double3 xformOp:translate = (-0.12, -0.018, 0.018)
+    }
+    over "cradle0_yp"
+    {
+        double3 xformOp:translate = (-0.12, 0.018, 0.018)
+    }
+
+    over "cradle1_xn"
+    {
+        double3 xformOp:translate = (-0.058, 0, 0.018)
+    }
+    over "cradle1_xp"
+    {
+        double3 xformOp:translate = (-0.022, 0, 0.018)
+    }
+    over "cradle1_yn"
+    {
+        double3 xformOp:translate = (-0.04, -0.018, 0.018)
+    }
+    over "cradle1_yp"
+    {
+        double3 xformOp:translate = (-0.04, 0.018, 0.018)
+    }
+
+    over "cradle2_xn"
+    {
+        double3 xformOp:translate = (0.022, 0, 0.018)
+    }
+    over "cradle2_xp"
+    {
+        double3 xformOp:translate = (0.058, 0, 0.018)
+    }
+    over "cradle2_yn"
+    {
+        double3 xformOp:translate = (0.04, -0.018, 0.018)
+    }
+    over "cradle2_yp"
+    {
+        double3 xformOp:translate = (0.04, 0.018, 0.018)
+    }
+
+    over "cradle3_xn"
+    {
+        double3 xformOp:translate = (0.102, 0, 0.018)
+    }
+    over "cradle3_xp"
+    {
+        double3 xformOp:translate = (0.138, 0, 0.018)
+    }
+    over "cradle3_yn"
+    {
+        double3 xformOp:translate = (0.12, -0.018, 0.018)
+    }
+    over "cradle3_yp"
+    {
+        double3 xformOp:translate = (0.12, 0.018, 0.018)
+    }
+}

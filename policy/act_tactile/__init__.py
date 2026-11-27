@@ -1,1 +1,1 @@
-"""UniVTAC ACT Tactile model; training and evaluation live in policy.adapters."""
+"""ACT Tactile data preparation and training integration."""

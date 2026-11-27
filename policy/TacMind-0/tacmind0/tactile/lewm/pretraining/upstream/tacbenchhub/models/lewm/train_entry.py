@@ -2,47 +2,18 @@
 
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
-
-from tacbenchhub.models.lewm.dinov3 import DEFAULT_DINOV3_HUB
 
 ROOT = Path(__file__).resolve().parents[3]
 LEWM = ROOT / "third_party" / "le-wm"
 CONFIG_DIR = ROOT / "configs" / "lewm"
 VENDOR_CONFIG_DIR = LEWM / "config" / "train"
-DEFAULT_STABLEWM_HOME = ROOT / "workspace" / "lewm"
-DATA_CONFIG = "tacbench_gear_t36_marker"
-VISUO_JEPA_DATA = "tacbench_multitask_visuo_jepa"
+VISUO_JEPA_DATA = "tacbench_official_visuo_jepa"
 VISUO_JEPA_MODEL = "visuo_jepa"
 VISUO_JEPA_BATCH_SIZE = "32"
 VISUO_JEPA_DEVICES = "1"
 VISUO_JEPA_NUM_WORKERS = "4"
-
-
-def require_vendor_clone() -> Path:
-    """Raise if ``third_party/le-wm`` is missing (gitignored local clone)."""
-    marker = LEWM / "train.py"
-    if not marker.is_file():
-        raise FileNotFoundError(
-            f"third_party/le-wm is missing ({LEWM}). Clone lucas-maes/le-wm "
-            "there before running visuo-JEPA or vendor mosaic training."
-        )
-    return LEWM
-
-
-def prepare_environ() -> None:
-    os.environ.setdefault("STABLEWM_HOME", str(DEFAULT_STABLEWM_HOME))
-    os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-    os.environ.setdefault("DINOV3_PATH", DEFAULT_DINOV3_HUB)
-    os.environ.setdefault("WANDB_MODE", "offline")
-    # ``le-wm`` is a local checkout with top-level ``train``, ``module``, and
-    # ``utils`` modules rather than an installable package. Keep this import
-    # boundary explicit and local to the vendor launcher.
-    for path in (str(LEWM), str(ROOT)):
-        if path not in sys.path:
-            sys.path[:0] = [path]
 
 
 def hydra_argv(argv: list[str] | None = None) -> list[str]:
@@ -89,13 +60,3 @@ def visuo_jepa_argv(argv: list[str] | None = None) -> list[str]:
         if key not in overrides:
             args.append(item)
     return args
-
-
-def run() -> None:
-    require_vendor_clone()
-    prepare_environ()
-    sys.argv = hydra_argv(sys.argv)
-    os.chdir(LEWM)
-    import train as lewm_train
-
-    lewm_train.run()

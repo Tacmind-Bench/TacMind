@@ -276,6 +276,8 @@ class NormStatsFile:
 def deserialize_norm_stats_file(data: str) -> NormStatsFile:
     """Deserialize either the historical or multi-robot file structure."""
     loaded = json.loads(data)
+    if loaded.get("tacmind_action_encoding") is not None:
+        raise ValueError("Unsupported TacMind-0 action normalization")
     if "norm_stats_by_robot" not in loaded:
         legacy = _NormStatsDict(**loaded)
         return NormStatsFile(norm_stats=legacy.norm_stats)
@@ -357,16 +359,3 @@ def serialize_json(
         indent=2,
         exclude_none=exclude_none,
     )
-
-
-def deserialize_json(data: str) -> dict[str, NormStats]:
-    """Deserialize the running statistics from a JSON string."""
-    return _NormStatsDict(**json.loads(data)).norm_stats
-
-
-def load(directory: pathlib.Path | str) -> dict[str, NormStats]:
-    """Load the normalization stats from a directory."""
-    path = pathlib.Path(directory) / "norm_stats.json"
-    if not path.exists():
-        raise FileNotFoundError(f"Norm stats file not found at: {path}")
-    return deserialize_json(path.read_text())

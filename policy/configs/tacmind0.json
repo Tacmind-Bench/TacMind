@@ -18,5 +18,65 @@
   "model": {
     "resources": "data/runs/taclewm_pretrain/resources",
     "world_weights": "data/runs/taclewm_pretrain/checkpoints/weights_epoch_20.pt"
+  },
+  "recipe": {
+    "model_config": {
+      "precision_policy": "bf16_mixed",
+      "bf16": true,
+      "llm_attn_implementation": "sdpa",
+      "vision_attn_implementation": "sdpa",
+      "action_attn_implementation": "sdpa",
+      "liger_kernel": false,
+      "freeze_vlm_embedding": true,
+      "vlm_gradient_checkpointing": false,
+      "ae_gradient_checkpointing": false
+    },
+    "optimizer_config": {
+      "optim": "adamw",
+      "base_lr": 2.5e-05,
+      "weight_decay": 1e-10,
+      "warmup_steps": 1000,
+      "adam_beta1": 0.9,
+      "adam_beta2": 0.95,
+      "adam_epsilon": 1e-08
+    },
+    "trainer_config": {
+      "fsdp1": false,
+      "save_strategy": "steps",
+      "save_total_limit": 50,
+      "save_only_model": false,
+      "logging_steps": 10,
+      "dataloader_persistent_workers": true,
+      "dataloader_prefetch_factor": 2,
+      "model_max_length": 1024,
+      "bf16": true,
+      "tf32": true,
+      "lr_scheduler_type": "cosine_with_min_lr",
+      "lr_scheduler_kwargs": {
+        "min_lr_rate": 0.1
+      },
+      "wandb_project": ""
+    },
+    "data_config": {
+      "agentview_augmentation": "light",
+      "wrist_augmentation": "light",
+      "augmentation_probability": 0.5,
+      "n_bins": 256,
+      "add_state": true,
+      "state_desc": [
+        "joint",
+        "joint",
+        "joint",
+        "joint",
+        "joint",
+        "joint",
+        "joint",
+        "gripper"
+      ],
+      "image_prompts": [
+        "Agent view",
+        "Wrist view"
+      ]
+    }
   }
 }

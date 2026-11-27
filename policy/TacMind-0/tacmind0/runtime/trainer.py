@@ -69,6 +69,9 @@ class PolicyTrainer(Trainer):
 
     def create_accelerator_and_postprocess(self):
         super().create_accelerator_and_postprocess()
+        self.accelerator.ddp_handler.gradient_as_bucket_view = (
+            self.exp_config.trainer_config.ddp_gradient_as_bucket_view
+        )
         self._configure_fsdp_precision()
         self._configure_fsdp_auto_wrap()
 
@@ -162,65 +165,61 @@ class PolicyTrainer(Trainer):
 
     def _link_exp_config(self) -> TrainingArguments:
         """Build Hugging Face training arguments from the experiment config."""
+        trainer = self.exp_config.trainer_config
+        optimizer = self.exp_config.optimizer_config
+        bucket_cap = trainer.ddp_bucket_cap_mb
+        if bucket_cap is not None and (type(bucket_cap) is not int or bucket_cap < 1):
+            raise ValueError("ddp_bucket_cap_mb must be a positive integer")
+        workers = trainer.dataloader_num_workers
+        seed = getattr(trainer, "seed", 42)
+        fp32_mixed = (
+            self.exp_config.model_config.precision_policy == FP32_MIXED_PRECISION_POLICY
+        )
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        use_fsdp = trainer.fsdp1 and world_size > 1
+        wandb_project = trainer.wandb_project
         linked_args = {
-            "output_dir": self.exp_config.trainer_config.output_dir,
-            "max_steps": self.exp_config.trainer_config.num_train_steps,
-            "per_device_train_batch_size": self.exp_config.trainer_config.per_device_train_batch_size,
-            "gradient_accumulation_steps": self.exp_config.trainer_config.gradient_accumulation_steps,
-            "save_strategy": self.exp_config.trainer_config.save_strategy,
-            "save_steps": self.exp_config.trainer_config.save_steps,
-            "save_total_limit": self.exp_config.trainer_config.save_total_limit,
-            "save_only_model": self.exp_config.trainer_config.save_only_model,
-            "logging_steps": self.exp_config.trainer_config.logging_steps,
-            "dataloader_num_workers": self.exp_config.trainer_config.dataloader_num_workers,
-            "dataloader_persistent_workers": getattr(
-                self.exp_config.trainer_config, "dataloader_persistent_workers", False
+            "output_dir": trainer.output_dir,
+            "max_steps": trainer.num_train_steps,
+            "per_device_train_batch_size": trainer.per_device_train_batch_size,
+            "gradient_accumulation_steps": trainer.gradient_accumulation_steps,
+            "save_strategy": trainer.save_strategy,
+            "save_steps": trainer.save_steps,
+            "save_total_limit": trainer.save_total_limit,
+            "save_only_model": trainer.save_only_model,
+            "logging_steps": trainer.logging_steps,
+            "dataloader_num_workers": workers,
+            "dataloader_persistent_workers": (
+                trainer.dataloader_persistent_workers if workers else False
             ),
-            "dataloader_prefetch_factor": getattr(
-                self.exp_config.trainer_config, "dataloader_prefetch_factor", None
+            "dataloader_prefetch_factor": (
+                trainer.dataloader_prefetch_factor if workers else None
             ),
             "dataloader_drop_last": True,
-            # Keep model_max_length controlled by the model or processor config.
-            "lr_scheduler_type": self.exp_config.trainer_config.lr_scheduler_type,
-            "lr_scheduler_kwargs": self.exp_config.trainer_config.lr_scheduler_kwargs,
-            "run_name": getattr(
-                self.exp_config.trainer_config,
-                "run_name",
-                os.path.basename(self.exp_config.trainer_config.output_dir),
-            ),
+            "accelerator_config": {"non_blocking": True},
+            "ddp_bucket_cap_mb": bucket_cap,
+            "ddp_find_unused_parameters": not use_fsdp,
+            "lr_scheduler_type": trainer.lr_scheduler_type,
+            "lr_scheduler_kwargs": trainer.lr_scheduler_kwargs,
+            "run_name": getattr(trainer, "run_name", os.path.basename(trainer.output_dir)),
             "remove_unused_columns": False,
             "optim": "adamw_torch",
-            "learning_rate": self.exp_config.optimizer_config.base_lr,
-            "adam_beta1": self.exp_config.optimizer_config.adam_beta1,
-            "adam_beta2": self.exp_config.optimizer_config.adam_beta2,
-            "adam_epsilon": self.exp_config.optimizer_config.adam_epsilon,
-            "warmup_steps": self.exp_config.optimizer_config.warmup_steps,
-            "weight_decay": self.exp_config.optimizer_config.weight_decay,
-            "seed": getattr(self.exp_config.trainer_config, "seed", 42),
-            "data_seed": getattr(self.exp_config.trainer_config, "seed", 42),
+            "learning_rate": optimizer.base_lr,
+            "adam_beta1": optimizer.adam_beta1,
+            "adam_beta2": optimizer.adam_beta2,
+            "adam_epsilon": optimizer.adam_epsilon,
+            "warmup_steps": optimizer.warmup_steps,
+            "weight_decay": optimizer.weight_decay,
+            "seed": seed + int(os.environ.get("RANK", 0)) if use_fsdp else seed,
+            "data_seed": seed,
+            "bf16": fp32_mixed or trainer.bf16,
+            "fp16": False,
+            "tf32": TF32_ENABLED if fp32_mixed else trainer.tf32,
+            "max_grad_norm": 1.0,
+            "report_to": ["wandb"] if wandb_project else [],
         }
-        if self.exp_config.model_config.precision_policy == FP32_MIXED_PRECISION_POLICY:
-            linked_args.update(
-                {
-                    "bf16": True,
-                    "fp16": False,
-                    "tf32": TF32_ENABLED,
-                }
-            )
-        else:
-            linked_args.update(
-                {
-                    "bf16": self.exp_config.trainer_config.bf16,
-                    "fp16": False,
-                    "tf32": self.exp_config.trainer_config.tf32,
-                }
-            )
-        linked_args["max_grad_norm"] = 1.0
-
-        wandb_project = self.exp_config.trainer_config.wandb_project
         if wandb_project:
             os.environ["WANDB_PROJECT"] = wandb_project
-            linked_args["report_to"] = ["wandb"]
             if os.environ.get("WANDB_DISABLED", "").lower() in {
                 "true",
                 "1",
@@ -228,26 +227,15 @@ class PolicyTrainer(Trainer):
                 "on",
             }:
                 os.environ["WANDB_DISABLED"] = "false"
-        else:
-            linked_args["report_to"] = []
 
-        world_size = int(os.environ.get("WORLD_SIZE", "1"))
-        if self.exp_config.trainer_config.fsdp1 and world_size > 1:
+        if use_fsdp:
             linked_args["fsdp"] = "shard_grad_op"
             linked_args["fsdp_config"] = {
                 "backward_prefetch": "BACKWARD_PRE",
                 "use_orig_params": True,
                 "sync_module_states": True,
             }
-            linked_args["ddp_find_unused_parameters"] = False
-            linked_args["seed"] += int(os.environ.get("RANK", 0))
-        else:
-            linked_args["ddp_find_unused_parameters"] = True
-        if linked_args["dataloader_num_workers"] == 0:
-            linked_args["dataloader_prefetch_factor"] = None
-            linked_args["dataloader_persistent_workers"] = False
-        training_args = TrainingArguments(**linked_args)
-        return training_args
+        return TrainingArguments(**linked_args)
 
     def compute_loss(self, model, inputs, return_outputs=False, *args, **kwargs):
         loss, outputs = super().compute_loss(model, inputs, return_outputs=True)

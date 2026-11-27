@@ -132,8 +132,6 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # List of datasets to sample from: name, version, weight, and optionally filter_dict_path
     datasets: Sequence[droid_rlds_dataset.RLDSDataset] = ()
-    # If true, local LeRobot datasets will drop episodes marked as anomalous in metadata.json.
-    exclude_anomalous_episodes: bool = False
     # Optional reduced transform pipeline used by norm-stat computation. This can skip image loading for
     # datasets where the statistics only depend on state/actions.
     stats_transforms: Sequence[_transforms.DataTransformFn] | None = None
@@ -219,8 +217,6 @@ class DataConfigFactory(abc.ABC):
     repo_ids: tuple[str, ...] | None = None
     # Determines how the assets will be loaded.
     assets: AssetsConfig = dataclasses.field(default_factory=AssetsConfig)
-    # If true, local LeRobot datasets will drop episodes marked as anomalous in metadata.json.
-    exclude_anomalous_episodes: bool = False
     # Base config that will be updated by the factory.
     base_config: tyro.conf.Suppress[DataConfig | None] = None
 
@@ -240,7 +236,6 @@ class DataConfigFactory(abc.ABC):
             asset_id=asset_id,
             norm_stats=self._load_norm_stats(epath.Path(self.assets.assets_dir or assets_dirs), asset_id),
             use_quantile_norm=model_config.model_type != ModelType.PI0,
-            exclude_anomalous_episodes=self.exclude_anomalous_episodes,
         )
 
     def _load_norm_stats(self, assets_dir: epath.Path, asset_id: str | None) -> dict[str, _transforms.NormStats] | None:
@@ -773,8 +768,8 @@ _CONFIGS = [
     TrainConfig(
         # Tactile action-predictor (v0, UNSUPERVISED): clone of flexiv_vision_reference (SAME
         # data root, element-wise EEF delta, constant 5e-5 / 20k / bs64) + the config-gated
-        # predictor path. Run via `scripts/train_n0vtla.py` (monkey-patches PI0Pytorch
-        # -> N0VTLAPolicy). tactile_predictor_enabled=True activates the g->z predictor prepended to the
+        # predictor path. Use `scripts/train_n0vtla.py` to select N0VTLAPolicy.
+        # tactile_predictor_enabled=True activates the g->z predictor prepended to the
         # action expert; loss is action_mse only (Predictor trained by the action gradient). No z*,
         # no future frames. use_tactile stays False so the base direct-injection modules aren't built.
         name="flexiv_tactile_reference",

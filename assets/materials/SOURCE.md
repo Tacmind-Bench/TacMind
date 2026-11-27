@@ -17,3 +17,8 @@ Table and plastic dependencies include [Bamboo](Bamboo/), [Oak](Oak/), [RustedMe
 Table layer: [table_maple.usda](../objects/table_maple/table_maple.usda).
 Source revision and paths: [dependency_sources.json](../../benchmark/config/dependency_sources.json).
 Code license: [LICENSE.RoboLab](../../benchmark/backends/gsmini/LICENSE.RoboLab).
+
+## Omniverse
+
+[Red_Glass.mdl](Red_Glass/Red_Glass.mdl) and its [GlassWithVolume](GlassWithVolume/GlassWithVolume.mdl)
+and [GlassUtils](GlassUtils/GlassUtils.mdl) dependencies come from the Omniverse cache.

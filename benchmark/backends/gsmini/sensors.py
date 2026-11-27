@@ -11,11 +11,10 @@ from functools import lru_cache
 
 from isaaclab.managers import ObservationGroupCfg, ObservationTermCfg
 from isaaclab.sensors import ContactSensor
-import isaaclab.sim as sim_utils
 from isaaclab.utils import configclass
 from pxr import Usd, UsdGeom
 
-from benchmark.backends.gsmini.robot import FrankaLiftEnvCfg, _lift_test_object_spawn_kwargs, _pad_centers_world
+from benchmark.backends.gsmini.robot import FrankaLiftEnvCfg, _pad_centers_world
 
 from benchmark.catalog import ROOT, ASSETS, ROBOT_ASSET
 from benchmark.scene.cameras import configure_rgb_cameras, vision_observations_cfg
@@ -51,8 +50,10 @@ def _planner_robot_geometry(robot_usd_path, signature):
     from pxr import UsdPhysics
     from curobo.config_io import load_yaml, join_path
     from curobo.content import get_robot_configs_path
+    from benchmark.backends.gsmini.motion import ARM_LIMIT_MARGIN_RAD
 
     config = load_yaml(join_path(get_robot_configs_path(), "franka.yml"))
+    config["robot_cfg"]["kinematics"]["cspace"]["position_limit_clip"] = ARM_LIMIT_MARGIN_RAD
     stage = Usd.Stage.Open(str(robot_usd_path))
     transforms = UsdGeom.XformCache()
     bounds = UsdGeom.BBoxCache(
@@ -243,14 +244,6 @@ class FrankaGsminiLiftEnvCfg(FrankaLiftEnvCfg):
         # Shared 20 Hz control/observations; retain the 100 Hz physics steps.
         self.decimation = 5
         self.sim.render_interval = self.decimation
-        self.events.reset_object_position.params["robot_config"] = planner_robot
-        # A narrow curved surface leaves visible contact boundaries on the gel.
-        # Keep enough height for the sensor housing to clear the table.
-        self.scene.object.spawn = sim_utils.CylinderCfg(
-            radius=0.009, height=0.040,
-            **_lift_test_object_spawn_kwargs(self.scene.object.spawn.rigid_props),
-        )
-        self.scene.object.init_state.pos = (0.5, 0.0, 0.022)
         self.scene.robot.spawn.usd_path = str(ASSETS / ROBOT_ASSET)
         self.scene.robot.spawn.activate_contact_sensors = True
         configure_contact_sensors(self, [self.scene.object.prim_path])

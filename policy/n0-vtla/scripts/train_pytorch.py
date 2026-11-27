@@ -130,12 +130,6 @@ def set_seed(seed: int, rank: int):
         torch.cuda.manual_seed_all(seed + rank)
 
 
-def build_datasets(config: _config.TrainConfig):
-    # Use the unified data loader with PyTorch framework
-    data_loader = _data.create_data_loader(config, framework="pytorch", shuffle=True)
-    return data_loader, data_loader.data_config()
-
-
 def get_model_state_dict(model):
     """Get state dict from model, handling DDP wrapper."""
     return (
@@ -154,13 +148,13 @@ def get_model_parameters(model):
     )
 
 
-def save_checkpoint(model, optimizer, global_step, config, is_main, data_config):
+def save_checkpoint(model, optimizer, global_step, config, is_main, data_config, *, checkpoint_callback=None):
     """Save a checkpoint with model state, optimizer state, and metadata."""
     if not is_main:
         return
 
     # Only save if it's time to save or if it's the final step
-    if (global_step % config.save_interval == 0 and global_step > 0) or global_step == config.num_train_steps - 1:
+    if (global_step % config.save_interval == 0 and global_step > 0) or global_step == config.num_train_steps:
         # Create temporary directory for atomic checkpoint saving
         final_ckpt_dir = config.checkpoint_dir / f"{global_step}"
         tmp_ckpt_dir = config.checkpoint_dir / f"tmp_{global_step}"
@@ -190,6 +184,9 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
         if norm_stats is not None and data_config.asset_id is not None:
             _normalize.save(tmp_ckpt_dir / "assets" / data_config.asset_id, norm_stats)
 
+        if checkpoint_callback is not None:
+            checkpoint_callback(tmp_ckpt_dir)
+
         # Atomically move temp directory to final location
         if final_ckpt_dir.exists():
             shutil.rmtree(final_ckpt_dir)
@@ -200,20 +197,15 @@ def save_checkpoint(model, optimizer, global_step, config, is_main, data_config)
         # Log checkpoint to wandb
         if config.wandb_enabled:
             wandb.log({"checkpoint_step": global_step}, step=global_step)
+        return final_ckpt_dir
 
 
 def load_checkpoint(model, optimizer, checkpoint_dir, device):
     """Load the latest checkpoint and return the global step."""
-    checkpoint_steps = [
-        int(d.name)
-        for d in checkpoint_dir.iterdir()
-        if d.is_dir() and d.name.isdigit() and not d.name.startswith("tmp_")
-    ]
-
-    if not checkpoint_steps:
+    latest_step = get_latest_checkpoint_step(checkpoint_dir)
+    if latest_step is None:
         raise FileNotFoundError(f"No checkpoints found in {checkpoint_dir}")
 
-    latest_step = max(checkpoint_steps)
     ckpt_dir = checkpoint_dir / f"{latest_step}"
 
     # Clear memory before loading checkpoints
@@ -281,12 +273,8 @@ def load_checkpoint(model, optimizer, checkpoint_dir, device):
 
 def get_latest_checkpoint_step(checkpoint_dir):
     """Get the latest checkpoint step number from a checkpoint directory."""
-    checkpoint_steps = [
-        int(d.name)
-        for d in checkpoint_dir.iterdir()
-        if d.is_dir() and d.name.isdigit() and not d.name.startswith("tmp_")
-    ]
-    return max(checkpoint_steps) if checkpoint_steps else None
+    return max((int(path.name) for path in checkpoint_dir.iterdir() if path.is_dir() and path.name.isdecimal()),
+               default=None)
 
 
 def log_memory_usage(device, step, phase="unknown"):
@@ -322,7 +310,13 @@ def wait_for_path_state(path, *, should_exist: bool, timeout_s: float = 120.0, p
         time.sleep(poll_s)
 
 
-def train_loop(config: _config.TrainConfig):
+def train_loop(
+    config: _config.TrainConfig,
+    *,
+    dataset: _data.Dataset | None = None,
+    checkpoint_callback=None,
+    model_class=n0vtla.models_pytorch.pi0_pytorch.PI0Pytorch,
+):
     use_ddp, local_rank, device = setup_ddp()
     is_main = (not use_ddp) or (dist.get_rank() == 0)
     rank = dist.get_rank() if use_ddp else 0
@@ -404,13 +398,14 @@ def train_loop(config: _config.TrainConfig):
 
     # Pass the original batch size to data loader - it will handle DDP splitting internally
     trace_debug("before_build_datasets")
-    loader, data_config = build_datasets(config)
+    loader = _data.create_data_loader(config, dataset=dataset, framework="pytorch", shuffle=True)
+    data_config = loader.data_config()
     trace_debug("loader_ready")
 
     # Log sample images to wandb on first batch
     if is_main and config.wandb_enabled and not resuming:
         # Create a separate data loader for sample batch to avoid consuming the main loader
-        sample_data_loader = _data.create_data_loader(config, framework="pytorch", shuffle=False)
+        sample_data_loader = _data.create_data_loader(config, dataset=dataset, framework="pytorch", shuffle=False)
         sample_batch = next(iter(sample_data_loader))
         # Convert observation and actions to torch tensors
         observation, actions = sample_batch
@@ -463,7 +458,7 @@ def train_loop(config: _config.TrainConfig):
         object.__setattr__(model_cfg, "dtype", config.pytorch_training_precision)
 
     trace_debug("before_model_init")
-    model = n0vtla.models_pytorch.pi0_pytorch.PI0Pytorch(model_cfg)
+    model = model_class(model_cfg)
     trace_debug("after_model_init")
     model = model.to(device)
     trace_debug("model_ready")
@@ -876,7 +871,9 @@ def train_loop(config: _config.TrainConfig):
             global_step += 1
             # Save checkpoint using the new mechanism
             trace_step0("step0 before_save_checkpoint")
-            save_checkpoint(model, optim, global_step, config, is_main, data_config)
+            save_checkpoint(
+                model, optim, global_step, config, is_main, data_config, checkpoint_callback=checkpoint_callback
+            )
             trace_step0("step0 after_save_checkpoint")
 
             # Update progress bar
@@ -899,10 +896,10 @@ def train_loop(config: _config.TrainConfig):
     cleanup_ddp()
 
 
-def main():
+def main(*, model_class=n0vtla.models_pytorch.pi0_pytorch.PI0Pytorch):
     init_logging()
     config = _config.cli()
-    train_loop(config)
+    train_loop(config, model_class=model_class)
 
 
 if __name__ == "__main__":

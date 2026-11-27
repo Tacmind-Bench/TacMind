@@ -132,25 +132,26 @@ class PreparedMarkerCache:
                         self.entries.popitem(last=False)
         return [found[key] for key in keys]
 
+    def stack_history(self, keys, decode) -> torch.Tensor:
+        return torch.stack(self.get_many(keys, decode), dim=1)
+
 
 class LoadTactileHistory:
     def __init__(self, image_dir: str, cache_size: int = 256) -> None:
-        self.image_dir = image_dir
+        from tacmind0.data.transforms import LoadImages
+
+        self.load_images = LoadImages(
+            ["marker_left", "marker_right"], image_dir, require_rgb=True
+        )
         self.cache = PreparedMarkerCache(cache_size)
 
     def __call__(self, data: dict) -> dict:
-        from tacmind0.data.transforms import LoadImages
-
-        t = data["meta_data"]["frame_index"]
-        indices = history_indices(t)
-        loader = LoadImages(
-            ["marker_left", "marker_right"], self.image_dir, require_rgb=True
-        )
-        pairs = self.cache.get_many(
+        indices = history_indices(data["meta_data"]["frame_index"])
+        history = self.cache.stack_history(
             [data["raw_lines"][index] for index in indices],
-            lambda line: loader(json.loads(line))["images"],
+            lambda line: self.load_images(json.loads(line))["images"],
         )
-        data["tactile_pixel_values"] = torch.stack(pairs, dim=1).unsqueeze(0)
+        data["tactile_pixel_values"] = history.unsqueeze(0)
         return data
 
 
@@ -189,10 +190,9 @@ class MarkerHistory:
         if not self.frames:
             raise ValueError("Empty marker history")
         start = max(0, self.frame_index - HISTORY_SPAN)
-        pairs = self.prepared.get_many(
+        return self.prepared.stack_history(
             history_indices(self.frame_index), lambda index: self.frames[index - start]
         )
-        return torch.stack(pairs, dim=1)
 
     def current_tensor(self) -> torch.Tensor:
         """Share the latest prepared pair with the Tac-FRS stream encoder."""

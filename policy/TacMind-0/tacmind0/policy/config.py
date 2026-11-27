@@ -1,12 +1,11 @@
 """TacMind-0 model, data, and trainer configuration."""
 
 import json
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
-
-from torch import nn
+from typing import ClassVar, Literal
 
 from tacmind0.constants.robot import ActionMode, RobotStateDesc, RobotType
 from tacmind0.data.augmentations import (
@@ -28,11 +27,11 @@ from tacmind0.model.modeling import TacMind0Config
 from tacmind0.runtime.data import compute_norm_stats
 from tacmind0.runtime.model import BaseModelConfig
 from tacmind0.runtime.training import BaseTrainerConfig
-from tacmind0.tactile.encoder import FrozenTactileEncoder
+from tacmind0.tactile.encoder import FrozenTactileEncoder, TactileFiLM
 from tacmind0.tactile.preprocessing import LoadTactileHistory
 
 from .checkpoints import strict_policy_load
-from .contracts import CONTRACT, validate_contract, validate_visual_augmentation
+from .contracts import CONTRACT, validate_visual_augmentation
 from .paths import ARTIFACTS_ROOT, PROJECT_ROOT
 
 
@@ -44,36 +43,40 @@ class TacMind0ModelConfig(BaseModelConfig):
     backbone_config: str = str(ARTIFACTS_ROOT / "taclewm" / "backbone_config.json")
     replace_tactile_encoder: bool = False
     vision_attn_implementation: str = "sdpa"
-    liger_kernel: bool = False
 
     def _load_base_checkpoint_model(self):
         saved = TacMind0Config.from_pretrained(
             self.model_name_or_path, local_files_only=True
         )
-        if saved.tactile_config is not None:
-            validate_contract(saved.tactile_config)
-            self.chunk_size = saved.chunk_size
-        attach_encoder = saved.tactile_config is None or self.replace_tactile_encoder
+        # Apply the requested runtime attention backends after model construction.
+        saved.vlm_config._attn_implementation = "sdpa"
+        saved.action_config._attn_implementation = "sdpa"
+        has_tactile = saved.tactile_config is not None
+        chunk_size = saved.chunk_size if has_tactile else self.chunk_size
+        attach_encoder = not has_tactile or self.replace_tactile_encoder
+        dtype = self._torch_dtype()
         model = strict_policy_load(
             self.model_name_or_path,
-            dtype=self._torch_dtype(),
-            overrides={"chunk_size": self.chunk_size},
+            dtype=dtype,
+            config=saved,
+            overrides={"chunk_size": chunk_size},
         )
+        self.chunk_size = chunk_size
         if attach_encoder:
             backbone = json.loads(Path(self.backbone_config).read_text())
             encoder = FrozenTactileEncoder(backbone)
             report = encoder.load_world_model(self.tactile_weights)
-            # Keep a trained policy's action/observation contract and projection
+            # Keep a trained policy's action/observation contract and fusion
             # weights when explicitly installing a newly adapted encoder.
             new_policy = model.config.tactile_config is None
             contract = CONTRACT if new_policy else model.config.tactile_config
             model.config.tactile_config = {**deepcopy(contract), "backbone": backbone}
             model.model.config.tactile_config = model.config.tactile_config
-            model.tactile_encoder = encoder.to(dtype=self._torch_dtype())
+            model.tactile_encoder = encoder.to(dtype=dtype)
             if new_policy:
-                model.tactile_projector = nn.Linear(
-                    384, model.config.vlm_config.text_config.hidden_size
-                ).to(dtype=self._torch_dtype())
+                model.tactile_film = TactileFiLM(
+                    model.config.vlm_config.text_config.hidden_size
+                ).to(dtype=dtype)
             model.tactile_load_report = report
         return model
 
@@ -85,6 +88,8 @@ class TacMind0ModelConfig(BaseModelConfig):
 
 @dataclass
 class TacMind0DataConfig:
+    image_transforms: ClassVar[tuple[Callable, Callable] | None] = None
+
     marker_cache_size: int = 256
     jsonl_dir: str = str(PROJECT_ROOT / "data" / "episodes")
     image_dir: str = str(PROJECT_ROOT / "data")
@@ -129,13 +134,24 @@ class TacMind0DataConfig:
             dataset_meta=self.dataset_metadata(),
         )
 
-    def build_dataset(self, processor, action_horizon, tokenizer_max_length=1024):
+    def build_dataset(
+        self,
+        processor,
+        action_horizon,
+        tokenizer_max_length=1024,
+        pad_to_multiple_of=None,
+    ):
         augmentation = self.visual_augmentation_contract()
+        norm_path = self.norm_stats_path(action_horizon)
+        tactile, images = self.image_transforms or (
+            LoadTactileHistory(self.image_dir, cache_size=self.marker_cache_size),
+            LoadImages(["images_1", "images_2"], self.image_dir),
+        )
         transforms = Pipeline(
             [
-                LoadTactileHistory(self.image_dir, cache_size=self.marker_cache_size),
+                tactile,
                 self._action_transform(action_horizon),
-                LoadImages(["images_1", "images_2"], self.image_dir),
+                images,
                 PixelTransform(
                     image_pipelines=[
                         (
@@ -150,7 +166,7 @@ class TacMind0DataConfig:
                     ]
                 ),
                 Normalize(
-                    str(self.norm_stats_path(action_horizon)),
+                    str(norm_path),
                     ["state", "action"],
                     use_quantiles=True,
                 ),
@@ -168,7 +184,11 @@ class TacMind0DataConfig:
             TacMind0Dataset(
                 self.jsonl_dir, transforms, dataset_meta=self.dataset_metadata()
             ),
-            TrainingCollator(processor.tokenizer.pad_token_id, tokenizer_max_length),
+            TrainingCollator(
+                processor.tokenizer.pad_token_id,
+                tokenizer_max_length,
+                pad_to_multiple_of=pad_to_multiple_of,
+            ),
         )
 
     def compute_norm_stats(self, action_horizon, batch_size=128, num_workers=32):

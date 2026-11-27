@@ -1,6 +1,5 @@
 {
   "task_suite_name": "tac_extra",
-  "total_tasks": 100,
   "sensor_profiles": [
     "gsmini"
   ],
@@ -68,11 +67,10 @@
             1
           ],
           "initial_position": [
-            0.08,
-            0,
+            -0.23,
+            -0.0813,
             0.574
           ],
-          "initial_yaw_rad": 3.141592653589793,
           "contact_bodies": [
             "drawer_handle_top"
           ],
@@ -96,7 +94,17 @@
               "target": 0.0
             }
           },
-          "grasp_prim": "AccessoryGrip"
+          "grasp_prim": "AccessoryGrip",
+          "initial_quat": [
+            0.8660254037844387,
+            0.0,
+            0.0,
+            0.49999999999999994
+          ],
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         }
       },
       "regions": {},
@@ -125,6 +133,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          -0.23,
+          -0.0813,
+          0.574
         ]
       },
       "episode_config": {
@@ -134,7 +147,8 @@
         "control_dt": 0.05,
         "timeout_s": 60.0,
         "target_joint": "drawer_top_joint",
-        "joint_direction": 1
+        "joint_direction": 1,
+        "shared_scene": false
       },
       "goals": [
         {
@@ -218,11 +232,10 @@
             1
           ],
           "initial_position": [
-            0.16,
-            0,
+            -0.18,
+            -0.06,
             0.574
           ],
-          "initial_yaw_rad": 3.141592653589793,
           "contact_bodies": [
             "door_left_nob_link"
           ],
@@ -246,7 +259,17 @@
               "target": 0.0
             }
           },
-          "grasp_prim": "AccessoryGrip"
+          "grasp_prim": "AccessoryGrip",
+          "initial_quat": [
+            0.8660254037844387,
+            0.0,
+            0.0,
+            0.49999999999999994
+          ],
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         }
       },
       "regions": {},
@@ -275,6 +298,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          -0.18,
+          -0.06,
+          0.574
         ]
       },
       "episode_config": {
@@ -284,7 +312,8 @@
         "control_dt": 0.05,
         "timeout_s": 60.0,
         "target_joint": "door_left_joint",
-        "joint_direction": -1
+        "joint_direction": -1,
+        "shared_scene": false
       },
       "goals": [
         {
@@ -372,7 +401,6 @@
             0,
             0.4202
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Handle"
           ],
@@ -394,7 +422,18 @@
             0,
             0,
             0.02
-          ]
+          ],
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         }
       },
       "regions": {},
@@ -423,6 +462,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          0.03,
+          0,
+          0.4202
         ]
       },
       "episode_config": {
@@ -432,7 +476,8 @@
         "control_dt": 0.05,
         "timeout_s": 60.0,
         "target_joint": "turn",
-        "joint_direction": 1
+        "joint_direction": 1,
+        "shared_scene": false
       },
       "goals": [
         {
@@ -516,7 +561,6 @@
             0,
             0.4202
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Button"
           ],
@@ -538,7 +582,18 @@
             0,
             0,
             0
-          ]
+          ],
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         }
       },
       "regions": {},
@@ -567,6 +622,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          0.03,
+          0,
+          0.4202
         ]
       },
       "episode_config": {
@@ -576,7 +636,8 @@
         "control_dt": 0.05,
         "timeout_s": 60.0,
         "target_joint": "press",
-        "joint_direction": 1
+        "joint_direction": 1,
+        "shared_scene": false
       },
       "goals": [
         {
@@ -662,7 +723,6 @@
             0,
             0.4202
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Lever"
           ],
@@ -677,7 +737,19 @@
             0,
             0,
             0.055
-          ]
+          ],
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         }
       },
       "regions": {},
@@ -706,6 +778,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          0.03,
+          0,
+          0.4202
         ]
       },
       "episode_config": {
@@ -715,7 +792,8 @@
         "control_dt": 0.05,
         "timeout_s": 60.0,
         "target_joint": "toggle",
-        "joint_direction": 1
+        "joint_direction": 1,
+        "shared_scene": false
       },
       "goals": [
         {
@@ -802,7 +880,6 @@
             0,
             0.4155
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Cap"
           ],
@@ -812,7 +889,19 @@
             0,
             0,
             0.062
-          ]
+          ],
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "holder": {
           "type": "extra_cap_holder",
@@ -827,7 +916,6 @@
             0,
             0.4202
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [],
           "joint_position_ranges": {},
           "joint_defaults": {
@@ -846,7 +934,17 @@
               "target": -0.0015
             }
           },
-          "initial_region": "holder_region"
+          "initial_region": "holder_region",
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         }
       },
       "regions": {},
@@ -875,6 +973,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          0.03,
+          0,
+          0.4155
         ]
       },
       "episode_config": {
@@ -885,7 +988,8 @@
         "timeout_s": 60.0,
         "target_joint": null,
         "joint_direction": 1,
-        "physics_timestep_note": "400 Hz resolves the passive 4000 N/m retaining shoes; 100 Hz produced sustained reset angular-speed oscillation. Mechanical parameters and 20 Hz control unchanged."
+        "physics_timestep_note": "400 Hz resolves the passive 4000 N/m retaining shoes; 100 Hz produced sustained reset angular-speed oscillation. Mechanical parameters and 20 Hz control unchanged.",
+        "shared_scene": false
       },
       "goals": [
         {
@@ -967,18 +1071,27 @@
             1
           ],
           "initial_position": [
-            0.03,
+            0.015,
             0,
             0.4202
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Rail"
           ],
           "joint_position_ranges": {},
           "initial_region": "mechanism_region",
           "kinematic": true,
-          "fixed_mount": true
+          "fixed_mount": true,
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "grasp_point_frame": "geometry"
         }
       },
       "regions": {},
@@ -1007,6 +1120,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          0.015,
+          0,
+          0.4202
         ]
       },
       "episode_config": {
@@ -1016,7 +1134,8 @@
         "control_dt": 0.05,
         "timeout_s": 60.0,
         "target_joint": null,
-        "joint_direction": 1
+        "joint_direction": 1,
+        "shared_scene": false
       },
       "goals": [
         {
@@ -1110,7 +1229,6 @@
             0,
             0.4504
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Block"
           ],
@@ -1120,7 +1238,19 @@
             0.043,
             0,
             0.01
-          ]
+          ],
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "support": {
           "type": "extra_pivot_support",
@@ -1135,11 +1265,21 @@
             0,
             0.4202
           ],
-          "initial_yaw_rad": 0,
           "kinematic": true,
           "contact_bodies": [],
           "joint_position_ranges": {},
-          "initial_region": "support_region"
+          "initial_region": "support_region",
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         }
       },
       "regions": {},
@@ -1168,6 +1308,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          0.03,
+          0,
+          0.4504
         ]
       },
       "episode_config": {
@@ -1177,7 +1322,8 @@
         "control_dt": 0.05,
         "timeout_s": 60.0,
         "target_joint": null,
-        "joint_direction": 1
+        "joint_direction": 1,
+        "shared_scene": false
       },
       "goals": [
         {
@@ -1261,7 +1407,7 @@
             1
           ],
           "initial_position": [
-            -0.08440984042665702,
+            -0.17440984042665703,
             -0.01137815239499597,
             0.47407538199452226
           ],
@@ -1271,12 +1417,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_0_region"
+          "initial_region": "piece_0_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "piece_1": {
           "type": "extra_slice_banana_1",
@@ -1287,7 +1438,7 @@
             1
           ],
           "initial_position": [
-            -0.05304663823160604,
+            -0.14304663823160604,
             0.03333288237420178,
             0.47481511659709436
           ],
@@ -1297,12 +1448,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_1_region"
+          "initial_region": "piece_1_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "piece_2": {
           "type": "extra_slice_banana_2",
@@ -1313,7 +1469,7 @@
             1
           ],
           "initial_position": [
-            -0.019265905637626497,
+            -0.10926590563762649,
             0.04743336198723252,
             0.4733671455919854
           ],
@@ -1323,12 +1479,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_2_region"
+          "initial_region": "piece_2_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "piece_3": {
           "type": "extra_slice_banana_3",
@@ -1339,7 +1500,7 @@
             1
           ],
           "initial_position": [
-            0.012415316752447971,
+            -0.07758468324755202,
             0.047618358600871845,
             0.47139864089494765
           ],
@@ -1349,12 +1510,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_3_region"
+          "initial_region": "piece_3_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "mechanism": {
           "type": "extra_slice_banana_4",
@@ -1365,7 +1531,7 @@
             1
           ],
           "initial_position": [
-            0.044979194857800955,
+            -0.04502080514219904,
             0.03868704495582267,
             0.47071493519026003
           ],
@@ -1375,12 +1541,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "mechanism_region"
+          "initial_region": "mechanism_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "piece_5": {
           "type": "extra_slice_banana_5",
@@ -1391,7 +1562,7 @@
             1
           ],
           "initial_position": [
-            0.07749774444163283,
+            -0.012502255558367162,
             0.02534819248413501,
             0.4708097700309725
           ],
@@ -1401,12 +1572,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_5_region"
+          "initial_region": "piece_5_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "piece_6": {
           "type": "extra_slice_banana_6",
@@ -1417,7 +1593,7 @@
             1
           ],
           "initial_position": [
-            0.108955845777341,
+            0.01895584577734101,
             0.00747705917588055,
             0.4723168711189706
           ],
@@ -1427,12 +1603,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_6_region"
+          "initial_region": "piece_6_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "piece_7": {
           "type": "extra_slice_banana_7",
@@ -1443,7 +1624,7 @@
             1
           ],
           "initial_position": [
-            0.14379542542116422,
+            0.05379542542116422,
             -0.01859828718511169,
             0.4742063381125252
           ],
@@ -1453,12 +1634,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_7_region"
+          "initial_region": "piece_7_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "knife": {
           "type": "extra_slice_knife22r_0",
@@ -1479,14 +1665,17 @@
             0.3631285017493622,
             0.6067435135353847
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
           "initial_region": "knife_region",
           "kinematic": false,
-          "reset_frame": "robot_hand"
+          "reset_frame": "robot_hand",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "board": {
           "type": "extra_cut_board",
@@ -1497,7 +1686,7 @@
             1
           ],
           "initial_position": [
-            0,
+            -0.09,
             0,
             0.4324
           ],
@@ -1507,13 +1696,17 @@
             0,
             0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Body"
           ],
           "joint_position_ranges": {},
           "initial_region": "board_region",
-          "kinematic": true
+          "kinematic": true,
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         }
       },
       "regions": {},
@@ -1535,13 +1728,13 @@
         "yaw_jitter_rad": 0.13962634015954636,
         "max_attempts": 32,
         "arm_joint_positions": [
-          0.0,
-          -0.5,
-          0.0,
-          -2.1,
-          0.0,
-          1.6,
-          0.7853981633974483
+          -0.174002,
+          0.008592,
+          0.0240063,
+          -2.3618934,
+          -0.0002959,
+          2.3704853,
+          0.7856088
         ],
         "knife_initialization": "physical in-hand grasp; root pose/finger initialization at reset only, then frictional holding without attachments",
         "tool_grasp_initial_joint_pos": 0.0105,
@@ -1551,7 +1744,12 @@
           0.0125,
           0
         ],
-        "max_tool_reset_slip_m": 0.005
+        "max_tool_reset_slip_m": 0.005,
+        "anchor_m": [
+          -0.04502080514219904,
+          0.03868704495582267,
+          0.47071493519026003
+        ]
       },
       "episode_config": {
         "task_type": "slice",
@@ -1579,7 +1777,12 @@
         "robot_asset": "robots/Franka_gsmini/tacmind_cutting.usda",
         "gel_contact_stiffness_n_m": 2000.0,
         "gel_contact_damping_n_s_m": 1.0,
-        "gel_contact_calibration": "Uncalibrated effective per-contact spring; geometry and robot drives unchanged. Full native load-path and timestep checks required."
+        "gel_contact_calibration": "Uncalibrated effective per-contact spring; geometry and robot drives unchanged. Full native load-path and timestep checks required.",
+        "shared_scene": false,
+        "food_names": [
+          "piece_3",
+          "mechanism"
+        ]
       },
       "goals": [
         {
@@ -1664,7 +1867,7 @@
             1
           ],
           "initial_position": [
-            -0.12128801359579099,
+            -0.21128801359579097,
             -0.004421794688873106,
             0.475600125214229
           ],
@@ -1674,12 +1877,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_0_region"
+          "initial_region": "piece_0_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "piece_1": {
           "type": "extra_slice_cucumber_2_1",
@@ -1690,7 +1898,7 @@
             1
           ],
           "initial_position": [
-            -0.08647274949584073,
+            -0.17647274949584074,
             0.0012056791153245514,
             0.47474758726778654
           ],
@@ -1700,12 +1908,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_1_region"
+          "initial_region": "piece_1_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "piece_2": {
           "type": "extra_slice_cucumber_2_2",
@@ -1716,7 +1929,7 @@
             1
           ],
           "initial_position": [
-            -0.05033388650245792,
+            -0.14033388650245793,
             0.0022271604767654034,
             0.47431221726898354
           ],
@@ -1726,12 +1939,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_2_region"
+          "initial_region": "piece_2_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "piece_3": {
           "type": "extra_slice_cucumber_2_3",
@@ -1742,7 +1960,7 @@
             1
           ],
           "initial_position": [
-            -0.014954161500818212,
+            -0.10495416150081821,
             0.003156129214206768,
             0.4738041964665224
           ],
@@ -1752,12 +1970,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_3_region"
+          "initial_region": "piece_3_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "mechanism": {
           "type": "extra_slice_cucumber_2_4",
@@ -1768,7 +1991,7 @@
             1
           ],
           "initial_position": [
-            0.019182026623351455,
+            -0.07081797337664854,
             0.003076929389964731,
             0.47261297687426457
           ],
@@ -1778,12 +2001,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "mechanism_region"
+          "initial_region": "mechanism_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "piece_5": {
           "type": "extra_slice_cucumber_2_5",
@@ -1794,7 +2022,7 @@
             1
           ],
           "initial_position": [
-            0.053940678758923596,
+            -0.0360593212410764,
             0.004017296269904661,
             0.4727252153596982
           ],
@@ -1804,12 +2032,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_5_region"
+          "initial_region": "piece_5_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "piece_6": {
           "type": "extra_slice_cucumber_2_6",
@@ -1820,7 +2053,7 @@
             1
           ],
           "initial_position": [
-            0.08979149598923443,
+            -0.00020850401076556724,
             0.002776654067152958,
             0.47399188382021074
           ],
@@ -1830,12 +2063,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_6_region"
+          "initial_region": "piece_6_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "piece_7": {
           "type": "extra_slice_cucumber_2_7",
@@ -1846,7 +2084,7 @@
             1
           ],
           "initial_position": [
-            0.1265013169020733,
+            0.03650131690207331,
             -0.005222590763201222,
             0.4761945962915292
           ],
@@ -1856,12 +2094,17 @@
             0.0,
             0.0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
-          "initial_region": "piece_7_region"
+          "initial_region": "piece_7_region",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "knife": {
           "type": "extra_slice_knife22r_0",
@@ -1882,14 +2125,17 @@
             0.3631285017493622,
             0.6067435135353847
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Piece"
           ],
           "joint_position_ranges": {},
           "initial_region": "knife_region",
           "kinematic": false,
-          "reset_frame": "robot_hand"
+          "reset_frame": "robot_hand",
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "board": {
           "type": "extra_cut_board",
@@ -1900,7 +2146,7 @@
             1
           ],
           "initial_position": [
-            0,
+            -0.09,
             0,
             0.4324
           ],
@@ -1910,13 +2156,17 @@
             0,
             0
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Body"
           ],
           "joint_position_ranges": {},
           "initial_region": "board_region",
-          "kinematic": true
+          "kinematic": true,
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         }
       },
       "regions": {},
@@ -1938,13 +2188,13 @@
         "yaw_jitter_rad": 0.13962634015954636,
         "max_attempts": 32,
         "arm_joint_positions": [
-          0.0,
-          -0.5,
-          0.0,
-          -2.1,
-          0.0,
-          1.6,
-          0.7853981633974483
+          -0.174002,
+          0.008592,
+          0.0240063,
+          -2.3618934,
+          -0.0002959,
+          2.3704853,
+          0.7856088
         ],
         "knife_initialization": "physical in-hand grasp; root pose/finger initialization at reset only, then frictional holding without attachments",
         "tool_grasp_initial_joint_pos": 0.0105,
@@ -1954,7 +2204,12 @@
           0.0125,
           0
         ],
-        "max_tool_reset_slip_m": 0.005
+        "max_tool_reset_slip_m": 0.005,
+        "anchor_m": [
+          -0.07081797337664854,
+          0.003076929389964731,
+          0.47261297687426457
+        ]
       },
       "episode_config": {
         "task_type": "slice",
@@ -1982,7 +2237,12 @@
         "robot_asset": "robots/Franka_gsmini/tacmind_cutting.usda",
         "gel_contact_stiffness_n_m": 2000.0,
         "gel_contact_damping_n_s_m": 1.0,
-        "gel_contact_calibration": "Uncalibrated effective per-contact spring; geometry and robot drives unchanged. Full native load-path and timestep checks required."
+        "gel_contact_calibration": "Uncalibrated effective per-contact spring; geometry and robot drives unchanged. Full native load-path and timestep checks required.",
+        "shared_scene": false,
+        "food_names": [
+          "piece_3",
+          "mechanism"
+        ]
       },
       "goals": [
         {
@@ -2073,7 +2333,6 @@
             0,
             0.4202
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Block"
           ],
@@ -2092,7 +2351,17 @@
             "url": "https://ochromagroup.com/wp-content/uploads/2025/01/SpecSheets/Ochroma-balsa-wood-specs-v2.pdf",
             "local_path": "assets/objects/extra_push_block/balsa_material_source.pdf",
             "scope": "Manufacturer reference density for a fixed rigid engineering block, not real hardware calibration."
-          }
+          },
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "fixed_mount": false
         }
       },
       "obj_of_interest": [
@@ -2120,6 +2389,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          -0.05,
+          0,
+          0.4202
         ]
       },
       "episode_config": {
@@ -2137,7 +2411,8 @@
           "amplitude_m": 0.02,
           "points": 81,
           "parameterization": "x=length_m*u; y=amplitude_m*sin(2*pi*u); ordered coverage uses true curve arc length"
-        }
+        },
+        "shared_scene": false
       },
       "goals": [
         {
@@ -2236,7 +2511,6 @@
             0,
             0.45404
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Can"
           ],
@@ -2249,7 +2523,17 @@
             0.03384
           ],
           "kinematic": false,
-          "grasp_point_frame": "root"
+          "grasp_point_frame": "root",
+          "initial_quat": [
+            0.9238795325112867,
+            0.0,
+            0.0,
+            0.3826834323650898
+          ],
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "fixed_mount": false
         }
       },
       "obj_of_interest": [
@@ -2277,6 +2561,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          -0.05,
+          0,
+          0.45404
         ]
       },
       "episode_config": {
@@ -2288,7 +2577,8 @@
         "target_joint": null,
         "joint_direction": 1,
         "history_sampling": "native physics steps; pre-action observations remain at control rate",
-        "physical_parameters": "Fixed authored mass, inertia, friction and restitution; seeded poses only"
+        "physical_parameters": "Fixed authored mass, inertia, friction and restitution; seeded poses only",
+        "shared_scene": false
       },
       "goals": [
         {
@@ -2385,7 +2675,6 @@
             0,
             0.4202
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Medium",
             "Small",
@@ -2440,7 +2729,14 @@
               0.0375,
               0.06
             ]
-          ]
+          ],
+          "initial_quat": [
+            0.9238795325112867,
+            0.0,
+            0.0,
+            0.3826834323650898
+          ],
+          "reset_frame": "world"
         }
       },
       "obj_of_interest": [
@@ -2468,6 +2764,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          0.01,
+          0,
+          0.4202
         ]
       },
       "episode_config": {
@@ -2479,7 +2780,8 @@
         "target_joint": "medium_turn",
         "joint_direction": 1,
         "history_sampling": "native physics steps; pre-action observations remain at control rate",
-        "physical_parameters": "Fixed authored mass, inertia, friction and restitution; seeded poses only"
+        "physical_parameters": "Fixed authored mass, inertia, friction and restitution; seeded poses only",
+        "shared_scene": false
       },
       "goals": [
         {
@@ -2579,7 +2881,6 @@
             -0.08,
             0.4202
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Mug"
           ],
@@ -2592,7 +2893,17 @@
             0.1348
           ],
           "kinematic": false,
-          "grasp_point_frame": "root"
+          "grasp_point_frame": "root",
+          "initial_quat": [
+            0.8191520442889918,
+            0.0,
+            0.0,
+            0.573576436351046
+          ],
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "fixed_mount": false
         },
         "hook": {
           "type": "extra_mug_hook",
@@ -2607,7 +2918,6 @@
             0.02,
             0.4202
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Hook"
           ],
@@ -2615,7 +2925,17 @@
           "initial_region": "mechanism_region",
           "mass_kg": 0.2,
           "kinematic": false,
-          "fixed_mount": true
+          "fixed_mount": true,
+          "initial_quat": [
+            0.8191520442889918,
+            0.0,
+            0.0,
+            0.573576436351046
+          ],
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "grasp_point_frame": "geometry"
         }
       },
       "obj_of_interest": [
@@ -2643,6 +2963,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          -0.13,
+          -0.08,
+          0.4202
         ]
       },
       "episode_config": {
@@ -2655,7 +2980,8 @@
         "joint_direction": 1,
         "history_sampling": "native physics steps; pre-action observations remain at control rate",
         "physical_parameters": "Fixed authored mass, inertia, friction and restitution; seeded poses only",
-        "physics_timestep_note": "800 Hz for the lightweight cup/hook contact; control remains 20 Hz and GSmini parameters are unchanged."
+        "physics_timestep_note": "800 Hz for the lightweight cup/hook contact; control remains 20 Hz and GSmini parameters are unchanged.",
+        "shared_scene": false
       },
       "goals": [
         {
@@ -2748,7 +3074,6 @@
             0,
             0.4802
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Rod"
           ],
@@ -2761,7 +3086,17 @@
             0.02
           ],
           "kinematic": false,
-          "grasp_point_frame": "root"
+          "grasp_point_frame": "root",
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "fixed_mount": false
         }
       },
       "obj_of_interest": [
@@ -2790,7 +3125,12 @@
           1.6,
           0.7853981633974483
         ],
-        "grip_reference": "Locked only after a stable two-gel grasp is lifted at least 30 mm above the table. Initial approach and pickup do not count as axial slip."
+        "grip_reference": "Locked only after a stable two-gel grasp is lifted at least 30 mm above the table. Initial approach and pickup do not count as axial slip.",
+        "anchor_m": [
+          -0.015,
+          0,
+          0.4802
+        ]
       },
       "episode_config": {
         "task_type": "slip",
@@ -2801,7 +3141,8 @@
         "target_joint": null,
         "joint_direction": 1,
         "history_sampling": "native physics steps; pre-action observations remain at control rate",
-        "physical_parameters": "Fixed authored mass, inertia, friction and restitution; seeded poses only"
+        "physical_parameters": "Fixed authored mass, inertia, friction and restitution; seeded poses only",
+        "shared_scene": false
       },
       "goals": [
         {
@@ -2899,7 +3240,6 @@
             0.0,
             0.45666217812474047
           ],
-          "initial_yaw_rad": 0,
           "contact_bodies": [
             "Rod"
           ],
@@ -2918,7 +3258,11 @@
             0.0,
             0.7071067811865476,
             0.0
-          ]
+          ],
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "fixed_mount": false
         },
         "cradle": {
           "type": "extra_standing_cradle",
@@ -2933,14 +3277,23 @@
             0.0,
             0.4202
           ],
-          "initial_yaw_rad": 0.0,
           "contact_bodies": [
             "Fixture"
           ],
           "joint_position_ranges": {},
           "fixed_mount": true,
           "kinematic": false,
-          "mass_kg": 0.03301100042385178
+          "mass_kg": 0.03301100042385178,
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "grasp_point_frame": "geometry"
         }
       },
       "obj_of_interest": [
@@ -2969,7 +3322,12 @@
           1.6,
           0.7853981633974483
         ],
-        "support_geometry": "Native tabletop ray plus actual source collision radius and authored V face planes; no random Z."
+        "support_geometry": "Native tabletop ray plus actual source collision radius and authored V face planes; no random Z.",
+        "anchor_m": [
+          -0.015,
+          0.0,
+          0.45666217812474047
+        ]
       },
       "episode_config": {
         "task_type": "stand",
@@ -2980,7 +3338,8 @@
         "target_joint": null,
         "joint_direction": 1,
         "history_sampling": "native physics steps; pre-action observations remain at control rate",
-        "physical_parameters": "Fixed authored mass, inertia, friction and restitution; seeded poses only"
+        "physical_parameters": "Fixed authored mass, inertia, friction and restitution; seeded poses only",
+        "shared_scene": false
       },
       "goals": [
         {
@@ -3084,7 +3443,6 @@
             0,
             0.4202
           ],
-          "initial_yaw_rad": 0.0,
           "contact_bodies": [
             "Plunger",
             "Carriage",
@@ -3122,7 +3480,15 @@
             "Base": 0.2,
             "Carriage": 0.025,
             "Plunger": 0.01409152
-          }
+          },
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "reset_frame": "world",
+          "grasp_point_frame": "geometry"
         }
       },
       "obj_of_interest": [
@@ -3151,7 +3517,12 @@
           1.6,
           0.7853981633974483
         ],
-        "support_geometry": "Native tabletop ray plus authored collision base bottom z=0; common SE(2) jitter, no random Z."
+        "support_geometry": "Native tabletop ray plus authored collision base bottom z=0; common SE(2) jitter, no random Z.",
+        "anchor_m": [
+          -0.025,
+          0,
+          0.4202
+        ]
       },
       "episode_config": {
         "task_type": "press_slide",
@@ -3162,7 +3533,8 @@
         "target_joint": "slide",
         "joint_direction": 1,
         "history_sampling": "native physics steps; pre-action observations remain at control rate",
-        "physical_parameters": "Fixed authored mass, inertia, friction and restitution; seeded poses only"
+        "physical_parameters": "Fixed authored mass, inertia, friction and restitution; seeded poses only",
+        "shared_scene": false
       },
       "goals": [
         {
@@ -3265,7 +3637,6 @@
             -0.05,
             0.4202
           ],
-          "initial_yaw_rad": 3.141592653589793,
           "contact_bodies": [
             "Coupon"
           ],
@@ -3278,7 +3649,17 @@
             0.09
           ],
           "kinematic": true,
-          "mass_kg": 0.1
+          "mass_kg": 0.1,
+          "initial_quat": [
+            6.123233995736766e-17,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "reference_a": {
           "type": "extra_inspection_flat",
@@ -3293,7 +3674,6 @@
             0.0,
             0.4202
           ],
-          "initial_yaw_rad": 3.141592653589793,
           "contact_bodies": [
             "Coupon"
           ],
@@ -3306,7 +3686,17 @@
             0.09
           ],
           "kinematic": true,
-          "mass_kg": 0.1
+          "mass_kg": 0.1,
+          "initial_quat": [
+            6.123233995736766e-17,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         },
         "reference_b": {
           "type": "extra_inspection_flat",
@@ -3321,7 +3711,6 @@
             0.05,
             0.4202
           ],
-          "initial_yaw_rad": 3.141592653589793,
           "contact_bodies": [
             "Coupon"
           ],
@@ -3334,7 +3723,17 @@
             0.09
           ],
           "kinematic": true,
-          "mass_kg": 0.1
+          "mass_kg": 0.1,
+          "initial_quat": [
+            6.123233995736766e-17,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "fixed_mount": false,
+          "grasp_point_frame": "geometry"
         }
       },
       "obj_of_interest": [
@@ -3369,7 +3768,12 @@
           1.6,
           0.7853981633974483
         ],
-        "support_geometry": "Per-coupon native tabletop ray plus collision base bottom z=0; common SE(2) jitter and seeded permutation of the three slots."
+        "support_geometry": "Per-coupon native tabletop ray plus collision base bottom z=0; common SE(2) jitter and seeded permutation of the three slots.",
+        "anchor_m": [
+          -0.025,
+          -0.05,
+          0.4202
+        ]
       },
       "episode_config": {
         "task_type": "surface_inspection",
@@ -3378,7 +3782,9 @@
         "control_dt": 0.05,
         "timeout_s": 60.0,
         "history_sampling": "native physics steps; truth only in diagnostics",
-        "localization_reference": "Projected native enabled gel collision-window geometric center, not the mean of sparse contact points or a measured gel contact footprint. Require real front-window normal contact; reject any loaded pad whose center is outside the target tolerance."
+        "localization_reference": "Projected native enabled gel collision-window geometric center, not the mean of sparse contact points or a measured gel contact footprint. Require real front-window normal contact; reject any loaded pad whose center is outside the target tolerance.",
+        "shared_scene": false,
+        "target_joint": null
       },
       "goals": [
         {
@@ -3469,7 +3875,6 @@
             0.0,
             0.4572
           ],
-          "initial_yaw_rad": 0.0,
           "contact_bodies": [
             "Body"
           ],
@@ -3481,7 +3886,17 @@
             0.0,
             0.0048,
             0.037
-          ]
+          ],
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false
         },
         "socket": {
           "type": "pc_ram_socket",
@@ -3496,14 +3911,23 @@
             0.0,
             0.4552
           ],
-          "initial_yaw_rad": 0.0,
           "contact_bodies": [
             "Body"
           ],
           "joint_defaults": {},
           "joint_position_ranges": {},
           "mass_kg": 0.07726341000000003,
-          "fixed_mount": true
+          "fixed_mount": true,
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "grasp_point_frame": "geometry"
         }
       },
       "obj_of_interest": [
@@ -3537,6 +3961,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          -0.01,
+          0.0,
+          0.4572
         ]
       },
       "episode_config": {
@@ -3545,7 +3974,9 @@
         "physics_dt": 0.0005,
         "control_dt": 0.05,
         "timeout_s": 60.0,
-        "history_sampling": "native physics steps; truth only in diagnostics"
+        "history_sampling": "native physics steps; truth only in diagnostics",
+        "shared_scene": false,
+        "target_joint": null
       },
       "goals": [
         {
@@ -3558,7 +3989,6 @@
             0.00019999999999999998,
             0.00019999999999999998
           ],
-          "rotation_tolerance_rad": 0.005,
           "max_penetration_m": 0.0002,
           "max_forbidden_load_n": 0.01,
           "release_clearance_m": 0.002,
@@ -3645,7 +4075,6 @@
             -0.17,
             0.4202
           ],
-          "initial_yaw_rad": 0.0,
           "contact_bodies": [
             "Tool"
           ],
@@ -3660,7 +4089,19 @@
             0.025,
             0.0175
           ],
-          "wiping_height_m": 0.006
+          "wiping_height_m": 0.006,
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "joint_position_ranges": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false
         },
         "surface": {
           "type": "extra_wipe_bottle",
@@ -3675,12 +4116,23 @@
             0.015,
             0.4202
           ],
-          "initial_yaw_rad": 0.0,
           "contact_bodies": [
             "Surface"
           ],
           "mass_kg": 1.745560957094083,
-          "fixed_mount": true
+          "fixed_mount": true,
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "joint_position_ranges": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "grasp_point_frame": "geometry"
         }
       },
       "regions": {},
@@ -3711,6 +4163,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          -0.12,
+          -0.17,
+          0.4202
         ]
       },
       "episode_config": {
@@ -4045,7 +4502,9 @@
             0.048,
             0.1303222999979937
           ]
-        ]
+        ],
+        "shared_scene": false,
+        "target_joint": null
       },
       "goals": [
         {
@@ -4146,7 +4605,6 @@
             -0.17,
             0.4202
           ],
-          "initial_yaw_rad": 0.0,
           "contact_bodies": [
             "Tool"
           ],
@@ -4161,7 +4619,19 @@
             0.035,
             0.019
           ],
-          "wiping_height_m": 0.006
+          "wiping_height_m": 0.006,
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "joint_position_ranges": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "fixed_mount": false
         },
         "surface": {
           "type": "extra_wipe_board",
@@ -4176,12 +4646,23 @@
             0.015,
             0.4202
           ],
-          "initial_yaw_rad": 0.0,
           "contact_bodies": [
             "Surface"
           ],
           "mass_kg": 0.5266688,
-          "fixed_mount": true
+          "fixed_mount": true,
+          "initial_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "joint_defaults": {},
+          "joint_position_ranges": {},
+          "passive_actuators": {},
+          "reset_frame": "world",
+          "kinematic": false,
+          "grasp_point_frame": "geometry"
         }
       },
       "regions": {},
@@ -4212,6 +4693,11 @@
           0.0,
           1.6,
           0.7853981633974483
+        ],
+        "anchor_m": [
+          -0.12,
+          -0.17,
+          0.4202
         ]
       },
       "episode_config": {
@@ -4227,7 +4713,9 @@
           0.006,
           0.006,
           0.006
-        ]
+        ],
+        "shared_scene": false,
+        "target_joint": null
       },
       "goals": [
         {
@@ -4332,7 +4820,7 @@
         "commit": "046f7bf48865f3d3b48e64614350777fb5d5d163",
         "suite": "cutting",
         "scene": "dice",
-        "variant": ""
+        "variant": "tomato"
       },
       "objects": {},
       "fixtures": {},
@@ -4398,7 +4886,7 @@
         "commit": "046f7bf48865f3d3b48e64614350777fb5d5d163",
         "suite": "cutting",
         "scene": "slice",
-        "variant": ""
+        "variant": "carrot"
       },
       "objects": {},
       "fixtures": {},
@@ -5258,6 +5746,7 @@
         "scene": "classify_objects",
         "variant": ""
       },
+      "robot_base_pos": [0.0, -0.70, 0.994],
       "objects": {},
       "fixtures": {},
       "obj_of_interest": [],
@@ -5271,7 +5760,8 @@
       "episode_config": {
         "control_dt": 0.05,
         "timeout_s": 1800.0,
-        "task_type": "classify_objects"
+        "task_type": "classify_objects",
+        "robot_asset": "robots/Franka_gsmini/tacmind_cutting.usda"
       },
       "asset_groups": [
         "robobench/suites/puzzle/assets",
@@ -5373,7 +5863,8 @@
       "episode_config": {
         "control_dt": 0.05,
         "timeout_s": 1800.0,
-        "task_type": "stack_blocks"
+        "task_type": "stack_blocks",
+        "robot_asset": "robots/Franka_gsmini/tacmind_cutting.usda"
       },
       "asset_groups": [
         "robobench/suites/puzzle/assets",
@@ -5724,7 +6215,10 @@
               0.18
             ]
           ],
-          "jitter": 0.012
+          "jitter": [
+            0.012,
+            0.012
+          ]
         }
       ],
       "obj_of_interest": [
@@ -5744,9 +6238,6 @@
           "xy_threshold": 0.005,
           "height_threshold": 0.008,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             0.02373,
             0.0,
@@ -5767,7 +6258,6 @@
         }
       ],
       "background": "brown_photostudio/brown_photostudio.hdr",
-      "source_task_id": 70,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -5783,7 +6273,7 @@
       "episode_config": {
         "expert_family": "tube",
         "sensor_profile": "gsmini",
-        "expert_variant": 1
+        "post_release_settle": true
       }
     },
     {
@@ -6129,7 +6619,10 @@
               0.18
             ]
           ],
-          "jitter": 0.012
+          "jitter": [
+            0.012,
+            0.012
+          ]
         }
       ],
       "obj_of_interest": [
@@ -6149,9 +6642,6 @@
           "xy_threshold": 0.005,
           "height_threshold": 0.008,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             0.02373,
             0.0,
@@ -6172,7 +6662,6 @@
         }
       ],
       "background": "brown_photostudio/brown_photostudio.hdr",
-      "source_task_id": 69,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -6188,7 +6677,7 @@
       "episode_config": {
         "expert_family": "tube",
         "sensor_profile": "gsmini",
-        "expert_variant": 2
+        "post_release_settle": true
       }
     },
     {
@@ -6509,9 +6998,6 @@
           "xy_threshold": 0.005,
           "height_threshold": 0.008,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             0.02373,
             0.0,
@@ -6532,7 +7018,6 @@
         }
       ],
       "background": "reading_room_2k/reading_room_2k.hdr",
-      "source_task_id": 68,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -6548,7 +7033,7 @@
       "episode_config": {
         "expert_family": "tube",
         "sensor_profile": "gsmini",
-        "expert_variant": 3
+        "post_release_settle": true
       }
     },
     {
@@ -6869,9 +7354,6 @@
           "xy_threshold": 0.005,
           "height_threshold": 0.008,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             0.02373,
             0.0,
@@ -6892,7 +7374,6 @@
         }
       ],
       "background": "reading_room_2k/reading_room_2k.hdr",
-      "source_task_id": 67,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -6908,7 +7389,7 @@
       "episode_config": {
         "expert_family": "tube",
         "sensor_profile": "gsmini",
-        "expert_variant": 4
+        "post_release_settle": true
       }
     },
     {
@@ -7229,9 +7710,6 @@
           "xy_threshold": 0.005,
           "height_threshold": 0.008,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             0.02373,
             0.0,
@@ -7252,7 +7730,6 @@
         }
       ],
       "background": "reading_room_2k/reading_room_2k.hdr",
-      "source_task_id": 66,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -7268,7 +7745,7 @@
       "episode_config": {
         "expert_family": "tube",
         "sensor_profile": "gsmini",
-        "expert_variant": 5
+        "post_release_settle": true
       }
     },
     {
@@ -7772,7 +8249,10 @@
               0.144
             ]
           ],
-          "jitter": 0.012
+          "jitter": [
+            0.012,
+            0.012
+          ]
         }
       ],
       "obj_of_interest": [
@@ -7792,9 +8272,6 @@
           "xy_threshold": 0.005,
           "height_threshold": 0.008,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             0.02373,
             0.0,
@@ -7815,7 +8292,6 @@
         }
       ],
       "background": "art_studio_2k/art_studio_2k.hdr",
-      "source_task_id": 65,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -7831,7 +8307,7 @@
       "episode_config": {
         "expert_family": "tube",
         "sensor_profile": "gsmini",
-        "expert_variant": 6
+        "post_release_settle": true
       }
     },
     {
@@ -8335,7 +8811,10 @@
               0.144
             ]
           ],
-          "jitter": 0.012
+          "jitter": [
+            0.012,
+            0.012
+          ]
         }
       ],
       "obj_of_interest": [
@@ -8355,9 +8834,6 @@
           "xy_threshold": 0.005,
           "height_threshold": 0.008,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             0.02373,
             0.0,
@@ -8378,7 +8854,6 @@
         }
       ],
       "background": "art_studio_2k/art_studio_2k.hdr",
-      "source_task_id": 64,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -8394,7 +8869,7 @@
       "episode_config": {
         "expert_family": "tube",
         "sensor_profile": "gsmini",
-        "expert_variant": 7
+        "post_release_settle": true
       }
     },
     {
@@ -8898,7 +9373,10 @@
               0.144
             ]
           ],
-          "jitter": 0.012
+          "jitter": [
+            0.012,
+            0.012
+          ]
         }
       ],
       "obj_of_interest": [
@@ -8918,9 +9396,6 @@
           "xy_threshold": 0.005,
           "height_threshold": 0.008,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             0.02373,
             0.0,
@@ -8941,7 +9416,6 @@
         }
       ],
       "background": "art_studio_2k/art_studio_2k.hdr",
-      "source_task_id": 63,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -8957,7 +9431,7 @@
       "episode_config": {
         "expert_family": "tube",
         "sensor_profile": "gsmini",
-        "expert_variant": 8
+        "post_release_settle": true
       }
     },
     {
@@ -9448,9 +9922,6 @@
           "xy_threshold": 0.005,
           "height_threshold": 0.008,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             0.02373,
             0.0,
@@ -9471,7 +9942,6 @@
         }
       ],
       "background": "brown_photostudio/brown_photostudio.hdr",
-      "source_task_id": 62,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -9487,7 +9957,7 @@
       "episode_config": {
         "expert_family": "tube",
         "sensor_profile": "gsmini",
-        "expert_variant": 9
+        "post_release_settle": true
       }
     },
     {
@@ -9978,9 +10448,6 @@
           "xy_threshold": 0.005,
           "height_threshold": 0.008,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             0.02373,
             0.0,
@@ -10001,7 +10468,6 @@
         }
       ],
       "background": "brown_photostudio/brown_photostudio.hdr",
-      "source_task_id": 61,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -10017,7 +10483,7 @@
       "episode_config": {
         "expert_family": "tube",
         "sensor_profile": "gsmini",
-        "expert_variant": 10
+        "post_release_settle": true
       }
     },
     {
@@ -10508,9 +10974,6 @@
           "xy_threshold": 0.005,
           "height_threshold": 0.008,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             0.02373,
             0.0,
@@ -10531,7 +10994,6 @@
         }
       ],
       "background": "brown_photostudio/brown_photostudio.hdr",
-      "source_task_id": 60,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -10547,7 +11009,7 @@
       "episode_config": {
         "expert_family": "tube",
         "sensor_profile": "gsmini",
-        "expert_variant": 11
+        "post_release_settle": true
       }
     },
     {
@@ -10893,7 +11355,10 @@
               0.18
             ]
           ],
-          "jitter": 0.012
+          "jitter": [
+            0.012,
+            0.012
+          ]
         }
       ],
       "obj_of_interest": [
@@ -10913,12 +11378,20 @@
           "xy_threshold": 0.003,
           "height_threshold": 0.005,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true
+          "target_local_offset": [
+            -0.002,
+            0,
+            0.0785
+          ],
+          "expected_object_local_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ]
         }
       ],
       "background": "hotel_room_4k/hotel_room_4k.hdr",
-      "source_task_id": 58,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -10934,7 +11407,7 @@
       "episode_config": {
         "expert_family": "key",
         "sensor_profile": "gsmini",
-        "expert_variant": 13
+        "post_release_settle": true
       }
     },
     {
@@ -11280,7 +11753,10 @@
               0.18
             ]
           ],
-          "jitter": 0.012
+          "jitter": [
+            0.012,
+            0.012
+          ]
         }
       ],
       "obj_of_interest": [
@@ -11300,12 +11776,20 @@
           "xy_threshold": 0.003,
           "height_threshold": 0.005,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true
+          "target_local_offset": [
+            -0.002,
+            0,
+            0.0785
+          ],
+          "expected_object_local_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ]
         }
       ],
       "background": "hotel_room_4k/hotel_room_4k.hdr",
-      "source_task_id": 57,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -11321,7 +11805,7 @@
       "episode_config": {
         "expert_family": "key",
         "sensor_profile": "gsmini",
-        "expert_variant": 14
+        "post_release_settle": true
       }
     },
     {
@@ -11642,12 +12126,20 @@
           "xy_threshold": 0.003,
           "height_threshold": 0.005,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true
+          "target_local_offset": [
+            -0.002,
+            0,
+            0.0785
+          ],
+          "expected_object_local_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ]
         }
       ],
       "background": "reading_room_2k/reading_room_2k.hdr",
-      "source_task_id": 56,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -11663,7 +12155,7 @@
       "episode_config": {
         "expert_family": "key",
         "sensor_profile": "gsmini",
-        "expert_variant": 15
+        "post_release_settle": true
       }
     },
     {
@@ -11984,12 +12476,20 @@
           "xy_threshold": 0.003,
           "height_threshold": 0.005,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true
+          "target_local_offset": [
+            -0.002,
+            0,
+            0.0785
+          ],
+          "expected_object_local_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ]
         }
       ],
       "background": "reading_room_2k/reading_room_2k.hdr",
-      "source_task_id": 55,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -12005,7 +12505,7 @@
       "episode_config": {
         "expert_family": "key",
         "sensor_profile": "gsmini",
-        "expert_variant": 16
+        "post_release_settle": true
       }
     },
     {
@@ -12326,12 +12826,20 @@
           "xy_threshold": 0.003,
           "height_threshold": 0.005,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true
+          "target_local_offset": [
+            -0.002,
+            0,
+            0.0785
+          ],
+          "expected_object_local_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ]
         }
       ],
       "background": "reading_room_2k/reading_room_2k.hdr",
-      "source_task_id": 54,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -12347,7 +12855,7 @@
       "episode_config": {
         "expert_family": "key",
         "sensor_profile": "gsmini",
-        "expert_variant": 17
+        "post_release_settle": true
       }
     },
     {
@@ -12866,7 +13374,10 @@
               0.155
             ]
           ],
-          "jitter": 0.012
+          "jitter": [
+            0.012,
+            0.012
+          ]
         }
       ],
       "obj_of_interest": [
@@ -12886,12 +13397,20 @@
           "xy_threshold": 0.003,
           "height_threshold": 0.005,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true
+          "target_local_offset": [
+            -0.002,
+            0,
+            0.0785
+          ],
+          "expected_object_local_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ]
         }
       ],
       "background": "garage_2k/garage_2k.hdr",
-      "source_task_id": 53,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -12907,7 +13426,7 @@
       "episode_config": {
         "expert_family": "key",
         "sensor_profile": "gsmini",
-        "expert_variant": 18
+        "post_release_settle": true
       }
     },
     {
@@ -13426,7 +13945,10 @@
               0.155
             ]
           ],
-          "jitter": 0.012
+          "jitter": [
+            0.012,
+            0.012
+          ]
         }
       ],
       "obj_of_interest": [
@@ -13446,12 +13968,20 @@
           "xy_threshold": 0.003,
           "height_threshold": 0.005,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true
+          "target_local_offset": [
+            -0.002,
+            0,
+            0.0785
+          ],
+          "expected_object_local_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ]
         }
       ],
       "background": "garage_2k/garage_2k.hdr",
-      "source_task_id": 52,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -13467,7 +13997,7 @@
       "episode_config": {
         "expert_family": "key",
         "sensor_profile": "gsmini",
-        "expert_variant": 19
+        "post_release_settle": true
       }
     },
     {
@@ -13986,7 +14516,10 @@
               0.155
             ]
           ],
-          "jitter": 0.012
+          "jitter": [
+            0.012,
+            0.012
+          ]
         }
       ],
       "obj_of_interest": [
@@ -14006,12 +14539,20 @@
           "xy_threshold": 0.003,
           "height_threshold": 0.005,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true
+          "target_local_offset": [
+            -0.002,
+            0,
+            0.0785
+          ],
+          "expected_object_local_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ]
         }
       ],
       "background": "garage_2k/garage_2k.hdr",
-      "source_task_id": 51,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -14027,7 +14568,7 @@
       "episode_config": {
         "expert_family": "key",
         "sensor_profile": "gsmini",
-        "expert_variant": 20
+        "post_release_settle": true
       }
     },
     {
@@ -14518,12 +15059,20 @@
           "xy_threshold": 0.003,
           "height_threshold": 0.005,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true
+          "target_local_offset": [
+            -0.002,
+            0,
+            0.0785
+          ],
+          "expected_object_local_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ]
         }
       ],
       "background": "home_office/home_office.exr",
-      "source_task_id": 50,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -14539,7 +15088,7 @@
       "episode_config": {
         "expert_family": "key",
         "sensor_profile": "gsmini",
-        "expert_variant": 21
+        "post_release_settle": true
       }
     },
     {
@@ -15030,12 +15579,20 @@
           "xy_threshold": 0.003,
           "height_threshold": 0.005,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true
+          "target_local_offset": [
+            -0.002,
+            0,
+            0.0785
+          ],
+          "expected_object_local_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ]
         }
       ],
       "background": "home_office/home_office.exr",
-      "source_task_id": 49,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -15051,7 +15608,7 @@
       "episode_config": {
         "expert_family": "key",
         "sensor_profile": "gsmini",
-        "expert_variant": 22
+        "post_release_settle": true
       }
     },
     {
@@ -15542,12 +16099,20 @@
           "xy_threshold": 0.003,
           "height_threshold": 0.005,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true
+          "target_local_offset": [
+            -0.002,
+            0,
+            0.0785
+          ],
+          "expected_object_local_quat": [
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ]
         }
       ],
       "background": "home_office/home_office.exr",
-      "source_task_id": 48,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -15563,7 +16128,7 @@
       "episode_config": {
         "expert_family": "key",
         "sensor_profile": "gsmini",
-        "expert_variant": 23
+        "post_release_settle": true
       }
     },
     {
@@ -15932,8 +16497,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
             0.0,
             0.0,
@@ -15942,7 +16505,6 @@
         }
       ],
       "background": "aircraft_workshop_01_2k/aircraft_workshop_01_2k.hdr",
-      "source_task_id": 46,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -15958,7 +16520,7 @@
       "episode_config": {
         "expert_family": "hdmi",
         "sensor_profile": "gsmini",
-        "expert_variant": 25
+        "post_release_settle": true
       }
     },
     {
@@ -16327,8 +16889,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
             0.0,
             0.0,
@@ -16337,7 +16897,6 @@
         }
       ],
       "background": "aircraft_workshop_01_2k/aircraft_workshop_01_2k.hdr",
-      "source_task_id": 45,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -16353,7 +16912,7 @@
       "episode_config": {
         "expert_family": "hdmi",
         "sensor_profile": "gsmini",
-        "expert_variant": 26
+        "post_release_settle": true
       }
     },
     {
@@ -16674,8 +17233,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
             0.0,
             0.0,
@@ -16684,7 +17241,6 @@
         }
       ],
       "background": "tv_studio_4k/tv_studio_4k.hdr",
-      "source_task_id": 44,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -16700,7 +17256,7 @@
       "episode_config": {
         "expert_family": "hdmi",
         "sensor_profile": "gsmini",
-        "expert_variant": 27
+        "post_release_settle": true
       }
     },
     {
@@ -17021,8 +17577,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
             0.0,
             0.0,
@@ -17031,7 +17585,6 @@
         }
       ],
       "background": "tv_studio_4k/tv_studio_4k.hdr",
-      "source_task_id": 43,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -17047,7 +17600,7 @@
       "episode_config": {
         "expert_family": "hdmi",
         "sensor_profile": "gsmini",
-        "expert_variant": 28
+        "post_release_settle": true
       }
     },
     {
@@ -17368,8 +17921,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
             0.0,
             0.0,
@@ -17378,7 +17929,6 @@
         }
       ],
       "background": "tv_studio_4k/tv_studio_4k.hdr",
-      "source_task_id": 42,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -17394,7 +17944,7 @@
       "episode_config": {
         "expert_family": "hdmi",
         "sensor_profile": "gsmini",
-        "expert_variant": 29
+        "post_release_settle": true
       }
     },
     {
@@ -17921,8 +18471,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
             0.0,
             0.0,
@@ -17931,7 +18479,6 @@
         }
       ],
       "background": "aerodynamics_workshop/aerodynamics_workshop.hdr",
-      "source_task_id": 41,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -17947,7 +18494,7 @@
       "episode_config": {
         "expert_family": "hdmi",
         "sensor_profile": "gsmini",
-        "expert_variant": 30
+        "post_release_settle": true
       }
     },
     {
@@ -18474,8 +19021,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
             0.0,
             0.0,
@@ -18484,7 +19029,6 @@
         }
       ],
       "background": "aerodynamics_workshop/aerodynamics_workshop.hdr",
-      "source_task_id": 40,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -18500,7 +19044,7 @@
       "episode_config": {
         "expert_family": "hdmi",
         "sensor_profile": "gsmini",
-        "expert_variant": 31
+        "post_release_settle": true
       }
     },
     {
@@ -19027,8 +19571,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
             0.0,
             0.0,
@@ -19037,7 +19579,6 @@
         }
       ],
       "background": "aerodynamics_workshop/aerodynamics_workshop.hdr",
-      "source_task_id": 39,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -19053,7 +19594,7 @@
       "episode_config": {
         "expert_family": "hdmi",
         "sensor_profile": "gsmini",
-        "expert_variant": 32
+        "post_release_settle": true
       }
     },
     {
@@ -19544,8 +20085,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
             0.0,
             0.0,
@@ -19554,7 +20093,6 @@
         }
       ],
       "background": "home_office/home_office.exr",
-      "source_task_id": 38,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -19570,7 +20108,7 @@
       "episode_config": {
         "expert_family": "hdmi",
         "sensor_profile": "gsmini",
-        "expert_variant": 33
+        "post_release_settle": true
       }
     },
     {
@@ -20061,8 +20599,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
             0.0,
             0.0,
@@ -20071,7 +20607,6 @@
         }
       ],
       "background": "home_office/home_office.exr",
-      "source_task_id": 37,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -20087,7 +20622,7 @@
       "episode_config": {
         "expert_family": "hdmi",
         "sensor_profile": "gsmini",
-        "expert_variant": 34
+        "post_release_settle": true
       }
     },
     {
@@ -20578,8 +21113,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
             0.0,
             0.0,
@@ -20588,7 +21121,6 @@
         }
       ],
       "background": "home_office/home_office.exr",
-      "source_task_id": 36,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -20604,7 +21136,7 @@
       "episode_config": {
         "expert_family": "hdmi",
         "sensor_profile": "gsmini",
-        "expert_variant": 35
+        "post_release_settle": true
       }
     },
     {
@@ -20879,7 +21411,10 @@
               0.188
             ]
           ],
-          "jitter": 0.0156
+          "jitter": [
+            0.0156,
+            0.0156
+          ]
         }
       ],
       "obj_of_interest": [
@@ -20899,9 +21434,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             -0.0451481,
             0.0,
@@ -20910,7 +21442,6 @@
         }
       ],
       "background": "industrial_pipe_and_valve_01_2k/industrial_pipe_and_valve_01_2k.hdr",
-      "source_task_id": 34,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -20926,7 +21457,7 @@
       "episode_config": {
         "expert_family": "gear",
         "sensor_profile": "gsmini",
-        "expert_variant": 37
+        "post_release_settle": true
       },
       "randomization_groups": {}
     },
@@ -21202,7 +21733,10 @@
               0.188
             ]
           ],
-          "jitter": 0.0156
+          "jitter": [
+            0.0156,
+            0.0156
+          ]
         }
       ],
       "obj_of_interest": [
@@ -21222,9 +21756,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             -0.0451481,
             0.0,
@@ -21233,7 +21764,6 @@
         }
       ],
       "background": "industrial_pipe_and_valve_01_2k/industrial_pipe_and_valve_01_2k.hdr",
-      "source_task_id": 33,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -21249,7 +21779,7 @@
       "episode_config": {
         "expert_family": "gear",
         "sensor_profile": "gsmini",
-        "expert_variant": 38
+        "post_release_settle": true
       },
       "randomization_groups": {}
     },
@@ -21515,9 +22045,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             -0.0451481,
             0.0,
@@ -21526,7 +22053,6 @@
         }
       ],
       "background": "small_hangar_01_4k/small_hangar_01_4k.hdr",
-      "source_task_id": 32,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -21542,7 +22068,7 @@
       "episode_config": {
         "expert_family": "gear",
         "sensor_profile": "gsmini",
-        "expert_variant": 39
+        "post_release_settle": true
       },
       "randomization_groups": {}
     },
@@ -21808,9 +22334,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             -0.0451481,
             0.0,
@@ -21819,7 +22342,6 @@
         }
       ],
       "background": "small_hangar_01_4k/small_hangar_01_4k.hdr",
-      "source_task_id": 31,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -21835,7 +22357,7 @@
       "episode_config": {
         "expert_family": "gear",
         "sensor_profile": "gsmini",
-        "expert_variant": 40
+        "post_release_settle": true
       },
       "randomization_groups": {}
     },
@@ -22101,9 +22623,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             -0.0451481,
             0.0,
@@ -22112,7 +22631,6 @@
         }
       ],
       "background": "small_hangar_01_4k/small_hangar_01_4k.hdr",
-      "source_task_id": 30,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -22128,7 +22646,7 @@
       "episode_config": {
         "expert_family": "gear",
         "sensor_profile": "gsmini",
-        "expert_variant": 41
+        "post_release_settle": true
       },
       "randomization_groups": {}
     },
@@ -22394,7 +22912,10 @@
               0.18
             ]
           ],
-          "jitter": 0.0156
+          "jitter": [
+            0.0156,
+            0.0156
+          ]
         }
       ],
       "obj_of_interest": [
@@ -22414,9 +22935,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             -0.0451481,
             0.0,
@@ -22425,7 +22943,6 @@
         }
       ],
       "background": "aircraft_workshop_01_2k/aircraft_workshop_01_2k.hdr",
-      "source_task_id": 29,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -22441,7 +22958,7 @@
       "episode_config": {
         "expert_family": "gear",
         "sensor_profile": "gsmini",
-        "expert_variant": 42
+        "post_release_settle": true
       },
       "randomization_groups": {}
     },
@@ -22707,7 +23224,10 @@
               0.18
             ]
           ],
-          "jitter": 0.0156
+          "jitter": [
+            0.0156,
+            0.0156
+          ]
         }
       ],
       "obj_of_interest": [
@@ -22727,9 +23247,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             -0.0451481,
             0.0,
@@ -22738,7 +23255,6 @@
         }
       ],
       "background": "aircraft_workshop_01_2k/aircraft_workshop_01_2k.hdr",
-      "source_task_id": 28,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -22754,7 +23270,7 @@
       "episode_config": {
         "expert_family": "gear",
         "sensor_profile": "gsmini",
-        "expert_variant": 43
+        "post_release_settle": true
       },
       "randomization_groups": {}
     },
@@ -23020,7 +23536,10 @@
               0.18
             ]
           ],
-          "jitter": 0.0156
+          "jitter": [
+            0.0156,
+            0.0156
+          ]
         }
       ],
       "obj_of_interest": [
@@ -23040,9 +23559,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             -0.0451481,
             0.0,
@@ -23051,7 +23567,6 @@
         }
       ],
       "background": "aircraft_workshop_01_2k/aircraft_workshop_01_2k.hdr",
-      "source_task_id": 27,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -23067,7 +23582,7 @@
       "episode_config": {
         "expert_family": "gear",
         "sensor_profile": "gsmini",
-        "expert_variant": 44
+        "post_release_settle": true
       },
       "randomization_groups": {}
     },
@@ -23323,9 +23838,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             -0.0451481,
             0.0,
@@ -23334,7 +23846,6 @@
         }
       ],
       "background": "machine_shop_01_4k/machine_shop_01_4k.hdr",
-      "source_task_id": 26,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -23350,7 +23861,7 @@
       "episode_config": {
         "expert_family": "gear",
         "sensor_profile": "gsmini",
-        "expert_variant": 45
+        "post_release_settle": true
       },
       "randomization_groups": {}
     },
@@ -23606,9 +24117,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             -0.0451481,
             0.0,
@@ -23617,7 +24125,6 @@
         }
       ],
       "background": "machine_shop_01_4k/machine_shop_01_4k.hdr",
-      "source_task_id": 25,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -23633,7 +24140,7 @@
       "episode_config": {
         "expert_family": "gear",
         "sensor_profile": "gsmini",
-        "expert_variant": 46
+        "post_release_settle": true
       },
       "randomization_groups": {}
     },
@@ -23889,9 +24396,6 @@
           "xy_threshold": 0.004,
           "height_threshold": 0.006,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "force_threshold": 0.25,
-          "require_contact": true,
           "target_local_offset": [
             -0.0451481,
             0.0,
@@ -23900,7 +24404,6 @@
         }
       ],
       "background": "machine_shop_01_4k/machine_shop_01_4k.hdr",
-      "source_task_id": 24,
       "source_group": "tactile_core",
       "layout_xy_range": {
         "x": [
@@ -23916,7 +24419,7 @@
       "episode_config": {
         "expert_family": "gear",
         "sensor_profile": "gsmini",
-        "expert_variant": 47
+        "post_release_settle": true
       },
       "randomization_groups": {}
     },
@@ -23947,10 +24450,8 @@
             -0.012,
             0.012
           ],
-          "enable_force_threshold": "True",
-          "require_contact": true,
           "target_local_offset": [
-            0.02569,
+            0.030223125,
             0,
             0.00914
           ]
@@ -24088,7 +24589,6 @@
         0
       ],
       "background": "machine_shop_01_4k/machine_shop_01_4k.hdr",
-      "source_task_id": 0,
       "source_group": "precision_family",
       "layout_xy_range": {
         "x": [
@@ -24104,7 +24604,7 @@
       "episode_config": {
         "expert_family": "gear",
         "sensor_profile": "gsmini",
-        "expert_variant": 56
+        "post_release_settle": true
       }
     }
   ],

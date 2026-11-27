@@ -10,6 +10,11 @@ import math
 import numpy as np
 
 from benchmark.tasks.extra.contact_runtime import ContactRuntime, rotation
+from benchmark.tasks.extra.progress import advance_sample
+from benchmark.tasks.extra.scene_assets import spawn_with_fixed_mount
+from benchmark.tasks.success import GoalNotReached
+
+WIPING_ROTATION_STEP_RAD = .01
 
 
 def compressive_forces(scalars, normals, outward):
@@ -21,13 +26,12 @@ def snapshot_contact_view(sensor, dt, *, reuse_friction=False, cpu=False):
     """Freeze per-pair ranges: native normal/friction queries share indices."""
     from types import SimpleNamespace
     view=sensor.contact_physx_view
-    retained=getattr(sensor,'_extra_contact_friction_data',None) if reuse_friction else None
-    if retained is not None:
-        values,counts,starts=retained
+    if reuse_friction:
+        values,counts,starts=sensor._extra_contact_friction_data
         friction=(values,None,counts.clone(),starts.clone())
     normal=view.get_contact_data(dt=dt)
     normal=(*normal[:4],normal[4].clone(),normal[5].clone())
-    if retained is None:
+    if not reuse_friction:
         values,points,counts,starts=view.get_friction_data(dt=dt)
         friction=(values,points,counts.clone(),starts.clone())
     if cpu:
@@ -123,21 +127,18 @@ def loaded_patch_cells(cells, points, radius):
     return np.flatnonzero(distance <= radius).tolist()
 
 
-def wiping_normal_step(error, force, target=.10, *, residual=0., loaded=False):
+def wiping_normal_step(error, force, target=.10, *, loaded=False):
     """Use the geometric gap only in free space, including on curved objects."""
     if not loaded and force <= 1e-5 and error < -.001:
         return max(error,-.002)
-    increment=-float(np.clip((target-force)*.0005,-.0002,.0002))
-    # Retain unexecuted normal motion across control steps. Re-anchoring every
-    # tiny increment at the measured TCP can stall below the requested load.
-    return float(np.clip(residual+increment,-.002,.002))
+    return float(np.clip((force-target)*.0005,-.0002,.0002))
 
 
 def wiping_orientation(tcp, tool, surface):
     """Correct the measured wiping face through a bounded wrist command."""
     from scipy.spatial.transform import Rotation
     error=(surface*tool.inv()).as_rotvec()
-    error*=min(1.,.01/max(float(np.linalg.norm(error)),1e-12))
+    error*=min(1.,WIPING_ROTATION_STEP_RAD/max(float(np.linalg.norm(error)),1e-12))
     return Rotation.from_rotvec(error)*tcp
 
 
@@ -164,7 +165,7 @@ def follow_loaded_waypoints(points, servo, position, normal, *, min_force, max_f
             if min_force <= state['wipe_force_n'] <= max_force and np.linalg.norm(tangent)<=tolerance:
                 break
         else:
-            raise RuntimeError('Wiping waypoint could not recover loaded surface contact')
+            raise GoalNotReached('Wiping waypoint could not recover loaded surface contact')
 
 
 class WipingProgress:
@@ -183,31 +184,10 @@ class WipingProgress:
         self.contact_seen = False
         self.result = {'success': False, 'reason': 'no loaded wiping observed'}
 
-    def update(self, sample, dt, *, sample_id=None, advanced=True):
-        if isinstance(dt, bool) or not math.isfinite(dt) or not 0 < dt <= self.task['episode_config']['physics_dt']+1e-12:
-            raise ValueError('Wiping requires positive physics-rate samples')
-        if not advanced:
+    def update(self, sample, dt, *, sample_id, advanced=True):
+        if not advance_sample(self, sample_id, advanced):
             return deepcopy(self.result)
-        if type(sample_id) is not int or sample_id < 1:
-            raise ValueError('Wiping sample ID must be a positive integer')
-        if sample_id == self.last_sample:
-            return deepcopy(self.result)
-        if sample_id != self.samples+1:
-            raise ValueError('Wiping samples must be consecutive')
-        fields = ('left_gel_force_n', 'right_gel_force_n', 'wipe_force_n', 'tangent_speed_m_s',
-                  'housing_contact_load_n', 'other_robot_force_n', 'rigid_tool_force_n', 'rigid_penetration_m',
-                  'felt_compression_m', 'gel_compression_m', 'gel_thickness_m',
-                  'mount_error_m', 'mount_angle_rad', 'surface_clearance_m',
-                  'object_speed_m_s', 'angular_speed_rad_s')
-        for key in fields:
-            value = sample.get(key)
-            if isinstance(value, bool) or not isinstance(value, (int,float)) or not math.isfinite(value) or value < 0:
-                raise ValueError(f'Missing or invalid wiping metric: {key}')
-        touched = sample.get('touched_cells')
-        if not isinstance(touched, list) or any(type(i) is not int or not 0 <= i < len(self.distance) for i in touched):
-            raise ValueError('Invalid native wiping cells')
-        self.last_sample = sample_id
-        self.samples += 1
+        touched = sample['touched_cells']
         self.elapsed += dt
         g = self.goal
         limits = {'wipe_force_n':g['max_force_n'],
@@ -267,37 +247,16 @@ def configure_contacts(cfg):
 
 
 def spawn_surface(path, cfg, translation=None, orientation=None, **kwargs):
-    """Align the world mount before PhysX parses the authored fixed joint."""
-    import isaaclab.sim as sim_utils
-    from pxr import Gf, UsdGeom, UsdPhysics
-    prim = sim_utils.spawn_from_usd(path,cfg,translation=translation,orientation=orientation,**kwargs)
-    matrix = UsdGeom.XformCache().GetLocalToWorldTransform(prim.GetChild('Surface'))
-    joint = UsdPhysics.FixedJoint(prim.GetChild('Mount'))
-    joint.CreateLocalPos0Attr(Gf.Vec3f(*matrix.ExtractTranslation()))
-    q = matrix.ExtractRotationQuat()
-    joint.CreateLocalRot0Attr(Gf.Quatf(q.GetReal(),Gf.Vec3f(*q.GetImaginary())))
-    return prim
+    return spawn_with_fixed_mount(path, cfg, 'Surface', translation=translation, orientation=orientation, **kwargs)
 
 
 class WipingRuntime(ContactRuntime):
     def __init__(self, env):
-        self.env, self.kind = env, env.task['episode_config']['task_type']
-        self.spec = env.task['objects']['mechanism']
-        self.goal = env.task['goals'][0]
-        self.geometry = {}
-        self.initialized = False
-        self.last_sample = {}
-        self.original_update = env.scene.update
+        super().__init__(env)
+        self._gel_thickness = None
 
-        def update(dt, *args, **kwargs):
-            result = self.original_update(dt, *args, **kwargs)
-            if dt > 0 and self.initialized and not env._resetting:
-                self.physics_steps += 1
-                self.last_sample = self.sample(float(dt))
-                env.progress.update(self.last_sample, float(dt), sample_id=self.physics_steps)
-                self.draw_marks()
-            return result
-        env.scene.update = update
+    def _install_observer(self):
+        super()._install_observer(after_sample=lambda: self.draw_marks())
 
     def reset(self):
         self.cells = surface_cells(self.env.task)
@@ -366,7 +325,7 @@ class WipingRuntime(ContactRuntime):
         rigid = contact_penetration(robot_view, forbidden, self.env.cfg.sim.dt)
         gels = [i for i in range(robot_sensor.contact_physx_view.filter_count) if i not in forbidden]
         gel_compression = contact_penetration(robot_view, gels, self.env.cfg.sim.dt)
-        if not hasattr(self, '_gel_thickness'):
+        if self._gel_thickness is None:
             robot = self.env.scene['robot']
             pads = {robot.body_names.index('gelpad_'+side) for side in ('left','right')}
             self._gel_thickness = min(float(np.ptp(corners,axis=0).min())
@@ -451,8 +410,8 @@ def interaction_path(env):
     sp,sr = env.contact_runtime.pose('surface')
     cells = surface_cells(env.task)
     route = [p+[0.,0.,.07], p, p+[0.,0.,.12]]
-    for i in (0,len(cells)//2,len(cells)-1):
-        route.append(sp+sr.apply(cells[i])+[0.,0.,env.task['objects']['mechanism']['grasp_point_local_m'][2]])
+    route.extend(sp+sr.apply(cells[[0, len(cells)//2, -1]])
+                 +[0.,0.,env.task['objects']['mechanism']['grasp_point_local_m'][2]])
     route.append(route[-1]+[0.,0.,.04])
     return [(point,yaw) for point in route]
 
@@ -460,7 +419,7 @@ def interaction_path(env):
 def operation_view_report(env, surfaces, origin):
     from benchmark.tasks.extra.visuals import visible_surface_hits
     p,r = env.contact_runtime.pose('surface')
-    points = p+r.apply(surface_cells(env.task))
+    points = p+r.apply(surface_cells(env.task).copy())
     rows = []
     for point in points:
         direction = point-origin
@@ -483,7 +442,7 @@ def relax_wiping_grasp(env, motion):
     for _ in range(200):
         state=_state(env)
         if state['surface_clearance_m']<goal['withdrawal_m'] or state['wipe_force_n']>=goal['min_force_n']:
-            raise RuntimeError('The wiping tool must be withdrawn before relaxing its grasp')
+            raise GoalNotReached('The wiping tool must be withdrawn before relaxing its grasp')
         _grasp_load(env,state)
         left,right=state['left_gel_force_n'],state['right_gel_force_n']
         if abs(left-right)>.2*max(left,right):
@@ -494,7 +453,7 @@ def relax_wiping_grasp(env, motion):
         opening=float(np.clip(.04*(min(left,right)-target),.0001,.003))
         env.action[:,-1]=min(1.,float(env.action[0,-1])+opening)
         motion.step()
-    raise RuntimeError('Airborne wiping preload did not settle inside its bounded opening stroke')
+    raise GoalNotReached('Airborne wiping preload did not settle inside its bounded opening stroke')
 
 
 def execute_wiping(env, motion):
@@ -503,7 +462,6 @@ def execute_wiping(env, motion):
     from benchmark.tasks.extra.interaction import grasp_point
     runtime = env.contact_runtime
     yaw = wiping_grasp_yaw(env.task,runtime.layout)
-    if runtime.kind=='wipe_bottle':yaw+=math.pi/2
     quaternion = [0.,math.cos(yaw/2),math.sin(yaw/2),0.]
     def move(point, duration=1., converge=False, orientation=None):
         _state(env)
@@ -533,10 +491,10 @@ def execute_wiping(env, motion):
             distance=float(np.linalg.norm(error))
             if distance<.002 and i>=steps:
                 break
-            q=angles(min(1.,(i+1)/steps)).as_quat()[[3,0,1,2]]
+            q=angles(min(1.,(i+1)/steps)).as_quat(scalar_first=True)
             move(tcp+error*min(1.,.003/max(distance,1e-9)),env.step_dt,orientation=q)
         else:
-            raise RuntimeError('Grasped tool transport did not converge')
+            raise GoalNotReached('Grasped tool transport did not converge')
         _grasp_load(env,_state(env))
     env.expert_phase = 0
     grip = grasp_point(env)
@@ -578,62 +536,58 @@ def execute_wiping(env, motion):
             rows.append(np.vstack((row[0]+margin*(row[0]-row[1]),row,row[-1]+margin*(row[-1]-row[-2]))))
     first = sp+sr.apply(rows[0][0])
     world=sr*frame(rows[0][0])
-    orientation=(world*grasp_rotation.inv()).as_quat()[[3,0,1,2]]
+    orientation=(world*grasp_rotation.inv()).as_quat(scalar_first=True)
     approach=first+world.apply(grasp_offset)+[0.,0.,.035]
     if runtime.kind=='wipe_whiteboard':
         carry(approach,orientation)
     else:
         move(approach,1.2,True,orientation)
     env.expert_phase = 2
-    last_point=None
+    normal_offset=0.
     contact_established=False
     pressure_target=.10
     loaded_motion=False
-    active_normal=[0.,0.,1.]
     def servo(cell):
-        nonlocal last_point,contact_established,active_normal
+        nonlocal normal_offset,contact_established
         state = _state(env)
-        contact_established |= state['wipe_force_n']>1e-5
         left,right=state['left_gel_force_n'],state['right_gel_force_n']
         imbalance=.2 if runtime.kind=='wipe_whiteboard' else .4
-        # Loaded board reactions include the wiping moment. Re-centering from
-        # that force split walks the cap onto a case; retain the free-air pinch
-        # and keep the jaws aligned with the measured cap instead.
         airborne=state['wipe_force_n']<=1e-5 and (runtime.kind=='wipe_whiteboard' or state['surface_clearance_m']>.01)
         if airborne and abs(left-right)>imbalance*max(left,right):
             _balance_grasp(env,motion,limit=.002,step=.0001,relative=.15)
             state=_state(env)
-        # Flattening the pad and shear loading change the pinch. Regulate the
-        # measured grasp through jaw commands, without altering tool materials.
-        # The supported eraser unloads its carrying pinch on the board. Closing
-        # again to recover the airborne preload drives the rigid cap into gel.
         _grasp_load(env,state)
         p,r = runtime.pose()
         tcp = env.scene['ee_frame'].data.target_pos_w[0,0].cpu().numpy()
+        tcp_r=rotation(env.scene['ee_frame'].data.target_quat_w[0,0].cpu().numpy())
+        held_r=tcp_r*grasp_rotation
+        # Keep one tool reference tied to the captured grasp. Surface load must
+        # not move the wrist progressively through the grasped sponge.
+        reference=tcp-held_r.apply(grasp_offset)
         world=sr*frame(cell)
         normal=world.apply([0.,0.,1.])
-        active_normal=rotation(env.scene['robot'].data.root_quat_w[0].cpu().numpy()).inv().apply(normal)
+        surface=sp+sr.apply(cell)
         if runtime.kind=='wipe_whiteboard':
-            # The board supports the flat sole. Preserve the grasp frame as
-            # shear turns the eraser, rather than twisting a cap corner into gel.
-            orientation=(r*grasp_rotation.inv()).as_quat()[[3,0,1,2]]
+            orientation=r*grasp_rotation.inv()
         else:
-            tcp_r=rotation(env.scene['ee_frame'].data.target_quat_w[0,0].cpu().numpy())
-            orientation=wiping_orientation(tcp_r,r,world).as_quat()[[3,0,1,2]]
-        error = sp+sr.apply(cell)-p
-        normal_error = float(error@normal)
-        tangent = error-normal_error*normal
-        # Approach through free space, then regulate normal velocity directly.
-        # Do not accumulate free-space travel into a penetration target after
-        # the wiping pad reaches the surface.
-        residual=0. if last_point is None else float((last_point-tcp)@normal)
-        advance = wiping_normal_step(normal_error,state['wipe_force_n'],target=pressure_target,residual=residual,
-                                     loaded=contact_established)
-        delta = tangent+normal*advance
+            orientation=wiping_orientation(tcp_r,r,world)
+        if not contact_established and state['wipe_force_n']>1e-5:
+            normal_offset=float((reference-surface)@normal)
+            contact_established=True
+        error=surface-p
+        tangent=error-float(error@normal)*normal
+        if contact_established:
+            normal_offset+=wiping_normal_step(0.,state['wipe_force_n'],target=pressure_target,
+                                              loaded=True)
+            advance=float((surface+normal*normal_offset-reference)@normal)
+        else:
+            normal_error=float((surface-reference)@normal)
+            advance=wiping_normal_step(normal_error,state['wipe_force_n'],target=pressure_target)
+        delta=tangent+normal*advance
         lead=.0028 if runtime.kind=='wipe_bottle' else .0035 if loaded_motion else .002
-        point = tcp+delta*min(1.,lead/max(float(np.linalg.norm(delta)),1e-9))
-        last_point=point.copy()
-        return move(point,env.step_dt,orientation=orientation)
+        tool_point=reference+delta*min(1.,lead/max(float(np.linalg.norm(delta)),1e-9))
+        point=tool_point+(orientation*grasp_rotation).apply(grasp_offset)
+        return move(point,env.step_dt,orientation=orientation.as_quat(scalar_first=True))
     quiet=0
     previous_p,previous_r=runtime.pose()
     for _ in range(200):
@@ -648,42 +602,21 @@ def execute_wiping(env, motion):
         if quiet>=6:
             break
     else:
-        raise RuntimeError('Wiping pad could not establish physical surface contact')
+        raise GoalNotReached('Wiping pad could not establish physical surface contact')
     loaded_motion=True
-    if runtime.kind=='wipe_bottle':
-        # Leave a pressure margin above the loaded-sliding floor on the curved
-        # surface; a target at 0.10 N repeatedly dips below the 0.08 N gate.
-        pressure_target=2*runtime.goal['min_force_n']
-    else:
+    if runtime.kind=='wipe_whiteboard':
         pressure_target=.14
     def covered():
         return wiping_path_complete(env.progress)
-    from types import SimpleNamespace
-    original_controller=motion.controller
-    def slide_compute(position,quaternion,jacobian,joints):
-        target=original_controller.ee_pos_des.clone()
-        normal=target.new_tensor(active_normal)
-        error=target-position
-        if runtime.kind=='wipe_bottle':
-            from isaaclab.utils.math import quat_apply
-            offset=position.new_tensor(env.cfg.scene.ee_frame.target_frames[0].offset.pos).reshape(1,3)
-            desired_tcp=target+quat_apply(original_controller.ee_quat_des,offset)
-            actual_tcp=position+quat_apply(quaternion,offset)
-            error=desired_tcp-actual_tcp
-        tangent=error-(error*normal).sum(dim=-1,keepdim=True)*normal
-        original_controller.ee_pos_des=target+(2. if runtime.kind=='wipe_bottle' else 1.5)*tangent
-        try:
-            return original_controller.compute(position,quaternion,jacobian,joints)
-        finally:
-            original_controller.ee_pos_des=target
-    motion.controller=SimpleNamespace(set_command=original_controller.set_command,compute=slide_compute)
     for _ in range(2):
         for row in rows:
             # Transverse moves also run at a bounded Cartesian speed.
             p,_ = runtime.pose()
             previous = sr.inv().apply(p-sp)
             for cell in row:
-                count = max(2,math.ceil(float(np.linalg.norm(cell-previous))/.003))
+                angle = float((frame(cell)*frame(previous).inv()).magnitude())
+                count = max(2,math.ceil(float(np.linalg.norm(cell-previous))/.003),
+                            math.ceil(angle/WIPING_ROTATION_STEP_RAD))
                 follow_loaded_waypoints(np.linspace(previous,cell,count+1)[1:],servo,
                     lambda:sr.inv().apply(runtime.pose()[0]-sp),
                     lambda point:frame(point).apply([0.,0.,1.]),
@@ -699,9 +632,8 @@ def execute_wiping(env, motion):
         # Reverse the actual path for one physical rewipe when native coverage
         # is incomplete. The task timeout still bounds the complete attempt.
         rows=[row[::-1] for row in reversed(rows)]
-    motion.controller=original_controller
     if runtime.kind == 'wipe_whiteboard' and not covered():
-        raise RuntimeError('Whiteboard still has ink after the loaded wiping passes')
+        raise GoalNotReached('Whiteboard still has ink after the loaded wiping passes')
     env.expert_phase = 3
     tcp = env.scene['ee_frame'].data.target_pos_w[0,0].cpu().numpy()
     if runtime.kind=='wipe_whiteboard':
@@ -710,12 +642,12 @@ def execute_wiping(env, motion):
         state=_state(env)
         weight=env.task['objects']['mechanism']['mass_kg']*9.81
         if state['surface_clearance_m']>.002 or state['wipe_force_n']<.8*weight:
-            raise RuntimeError('Eraser must be supported by the board before regrasping')
+            raise GoalNotReached('Eraser must be supported by the board before regrasping')
         _freeze_arm(env)
         env.action[:,-1]=1.
         _hold(env,motion,.4)
         p,r=runtime.pose()
-        q=(r*grasp_rotation.inv()).as_quat()[[3,0,1,2]]
+        q=(r*grasp_rotation.inv()).as_quat(scalar_first=True)
         grip=grasp_point(env)+r.apply([0.,0.,.004])
         move(grip,1.,True,q)
         _pinch(env,motion,minimum_preload=.11,fine_step=.00125)
@@ -731,4 +663,4 @@ def execute_wiping(env, motion):
     else:
         _hold(env,motion,.6,grasp=True)
     if not env.progress.result['success']:
-        raise RuntimeError(f'Wiping did not satisfy native coverage: {env.progress.result}')
+        raise GoalNotReached(f'Wiping did not satisfy native coverage: {env.progress.result}')

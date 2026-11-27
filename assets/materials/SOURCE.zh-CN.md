@@ -17,3 +17,8 @@
 桌面层：[table_maple.usda](../objects/table_maple/table_maple.usda)。
 来源版本与路径：[dependency_sources.json](../../benchmark/config/dependency_sources.json)。
 代码许可：[LICENSE.RoboLab](../../benchmark/backends/gsmini/LICENSE.RoboLab)。
+
+## Omniverse
+
+[Red_Glass.mdl](Red_Glass/Red_Glass.mdl) 及其依赖 [GlassWithVolume](GlassWithVolume/GlassWithVolume.mdl)
+和 [GlassUtils](GlassUtils/GlassUtils.mdl) 来自 Omniverse 缓存。

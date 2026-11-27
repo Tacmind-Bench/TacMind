@@ -7,19 +7,14 @@ and physics-rate history checks defined here.
 from __future__ import annotations
 
 import math
-import traceback
 
-from benchmark.tasks.extra.contact import SAMPLE_FIELDS as CONTACT_STATE_FIELDS
-
-
-def native_history_kind(kind):
-    return kind in CONTACT_STATE_FIELDS or kind in {"stand", "press_slide", "surface_inspection", "ram"}
+from benchmark.scene.collision_geometry import bounds_corners
+from benchmark.tasks.success import GoalNotReached
 
 
 def _rotation(quaternion):
     from scipy.spatial.transform import Rotation
-    w, x, y, z = quaternion
-    return Rotation.from_quat([x, y, z, w])
+    return Rotation.from_quat(quaternion, scalar_first=True)
 
 
 def grasp_point(env):
@@ -27,25 +22,27 @@ def grasp_point(env):
     import numpy as np
     spec = env.task["objects"]["mechanism"]
     asset = env.scene["mechanism"]
-    if spec.get("grasp_point_frame") == "root":
+    if spec["grasp_point_frame"] == "root":
         position = asset.data.root_pos_w[0].cpu().numpy()
         rotation = _rotation(asset.data.root_quat_w[0].cpu().tolist())
         return position + rotation.apply(spec["grasp_point_local_m"])
-    from pxr import Usd, UsdGeom
-    from benchmark.catalog import object_asset
-
-    stage = Usd.Stage.Open(str(object_asset(spec["type"])))
-    root = stage.GetDefaultPrim()
-    body = stage.GetPrimAtPath(f"{root.GetPath()}/{spec['contact_bodies'][0]}")
-    bounds = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render", "proxy", "guide"])
-    grasp = body.GetChild(spec["grasp_prim"]) if "grasp_prim" in spec else body
-    center = bounds.ComputeWorldBound(grasp).ComputeCentroid()
-    local = UsdGeom.XformCache().GetLocalToWorldTransform(body).GetInverse().Transform(center)
-    offset = np.array(local) * np.array(spec["scale"])
+    body_name = spec["contact_bodies"][0]
     if "grasp_point_local_m" in spec:
-        offset = np.array(spec["grasp_point_local_m"])
+        offset = spec["grasp_point_local_m"]
+    else:
+        from pxr import Usd, UsdGeom
+        from benchmark.catalog import object_asset
+
+        stage = Usd.Stage.Open(str(object_asset(spec["type"])))
+        root = stage.GetDefaultPrim()
+        body = stage.GetPrimAtPath(f"{root.GetPath()}/{body_name}")
+        bounds = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render", "proxy", "guide"])
+        grasp = body.GetChild(spec["grasp_prim"]) if "grasp_prim" in spec else body
+        center = bounds.ComputeWorldBound(grasp).ComputeCentroid()
+        local = UsdGeom.XformCache().GetLocalToWorldTransform(body).GetInverse().Transform(center)
+        offset = np.array(local) * np.array(spec["scale"])
     if spec["asset_kind"] == "articulation":
-        i = asset.body_names.index(body.GetName())
+        i = asset.body_names.index(body_name.rsplit("/", 1)[-1])
         p, q = asset.data.body_pos_w[0, i], asset.data.body_quat_w[0, i]
     else:
         p, q = asset.data.root_pos_w[0], asset.data.root_quat_w[0]
@@ -54,31 +51,20 @@ def grasp_point(env):
 
 
 def interaction_path(env):
+    """Select the registered task path without importing unrelated implementations."""
+    from benchmark.tasks.extra.registry import IMPLEMENTATIONS
+    return IMPLEMENTATIONS[env.task["episode_config"]["task_type"]].load("path")(env)
+
+
+def _mechanism_interaction_path(env):
     """Nominal contact waypoints, without moving simulated task bodies."""
     import numpy as np
     from scipy.spatial.transform import Rotation
 
     kind = env.task["episode_config"]["task_type"]
-    if kind in {"wipe_bottle", "wipe_whiteboard"}:
-        from benchmark.tasks.extra.wiping import interaction_path as wiping_path
-        return wiping_path(env)
-    if kind == "ram":
-        from benchmark.tasks.extra.assembly import interaction_path as ram_path
-        return ram_path(env)
-    if kind == "surface_inspection":
-        from benchmark.tasks.extra.inspection import interaction_path as inspection_path
-        return inspection_path(env)
-    if kind == "press_slide":
-        from benchmark.tasks.extra.latch import interaction_path as latch_path
-        return latch_path(env)
-    if kind == "stand":
-        from benchmark.tasks.extra.placement import interaction_path as standing_path
-        return standing_path(env)
-    if native_history_kind(kind):
-        return contact_interaction_path(env)
     if kind == "slice":
         runtime = env.cutting
-        aim, frame, _ = runtime.aim()
+        aim, frame = runtime.aim()
         normal = frame.apply([1,0,0])
         yaw = math.atan2(normal[1],normal[0])+math.pi/2
         tcp = env.scene["ee_frame"].data.target_pos_w[0,0].cpu().numpy()
@@ -95,10 +81,22 @@ def interaction_path(env):
         low -= offset
         milestones = [tcp, tcp+[0,0,.07], high, low, low+[0,0,.15]]
         return [(a+(b-a)*t,yaw) for a,b in zip(milestones,milestones[1:]) for t in np.linspace(0,1,8)]
-    point = grasp_point(env)
     layout_q = env.reset_poses["mechanism"]["quaternion_wxyz"]
     layout = _rotation(layout_q)
     yaw = layout.as_euler("xyz")[2]
+    if kind == "contour":
+        from benchmark.tasks.extra.contour import contour_centerline
+
+        goal = env.task["goals"][0]
+        x, y, slopes = contour_centerline(goal)
+        height = goal["path_geometry"]["height_m"]
+        root = env.scene["mechanism"].data.root_pos_w[0].cpu().numpy()
+        points = [(root + layout.apply([px, py, height]), yaw + math.atan(slope))
+                  for px, py, slope in zip(x, y, slopes)]
+        lead_in = 0.009
+        start = [x[0] - lead_in, y[0] - lead_in * slopes[0], height]
+        return [(root + layout.apply(start), points[0][1]), *points]
+    point = grasp_point(env)
     if kind in {"drawer", "door"}:
         # Parallel jaws are pi-symmetric. Keep the approach on the nearby wrist
         # branch instead of commanding an unnecessary half-turn at a joint limit.
@@ -121,19 +119,13 @@ def interaction_path(env):
             index = asset.body_names.index("Lever")
             pivot = asset.data.body_pos_w[0, index].cpu().numpy()
             axis, angle = layout.apply([0, 1, 0]), math.radians(40)
-        for theta in np.linspace(0, angle, 25)[1:]:
-            rot = Rotation.from_rotvec(np.asarray(axis)*theta)
-            points.append((pivot + rot.apply(point-pivot), yaw+theta if kind in {"door", "valve"} else yaw))
+        angles = np.linspace(0, angle, 25)[1:]
+        positions = pivot + Rotation.from_rotvec(angles[:, None]*axis).apply(point-pivot)
+        points.extend(zip(positions, yaw+angles if kind in {"door", "valve"} else np.full(len(angles), yaw)))
     elif kind == "button":
         points.append((point + [0, 0, -0.010], yaw))
     elif kind == "cap":
         points.append((point + [0, 0, 0.06], yaw))
-    elif kind == "contour":
-        root = env.scene["mechanism"].data.root_pos_w[0].cpu().numpy()
-        points = [(root+layout.apply([x, 0.004*math.sin(2*math.pi*x/0.16), 0.04]),
-                   yaw+math.atan(0.004*2*math.pi/0.16*math.cos(2*math.pi*x/0.16)))
-                  for x in np.linspace(-0.08, 0.08, 41)]
-        points.insert(0, (root+layout.apply([-0.089, 0.004*2*math.pi/0.16*0.009, 0.04]), points[0][1]))
     else:
         base = env.scene["mechanism"].data.root_pos_w[0].cpu().numpy()
         anchor = base + layout.apply([-0.05, 0, 0])
@@ -147,6 +139,11 @@ def interaction_path(env):
     return points
 
 
+def roll_grasp_yaw(layout_yaw):
+    """Align the open jaws across the can using the nearer wrist orientation."""
+    return (layout_yaw + math.pi) % math.pi - math.pi/2
+
+
 def contact_interaction_path(env):
     """Geometry-based nominal paths; native robot probes establish feasibility."""
     import numpy as np
@@ -156,16 +153,15 @@ def contact_interaction_path(env):
     origin = data.root_pos_w[0].cpu().numpy()
     layout = _rotation(env.reset_poses["mechanism"]["quaternion_wxyz"])
     yaw = layout.as_euler("xyz")[2]
-    point = grasp_point(env)
-    points = [(point+[0, 0, .10], yaw), (point, yaw)]
     if kind == "push":
+        contact_height = grasp_point(env)[2]
         config = env.task["episode_config"]["contact_path"]
         bounds = np.asarray(env.task["objects"]["mechanism"]["view_bounds_local_m"])
         half = (bounds[1]-bounds[0])/2
         points, normals = [], []
         # The round face lets the pad push along the curve tangent without
         # relying on lateral gel friction to steer a flat face.
-        for u in np.linspace(0, 1, config.get("points", 81)):
+        for u in np.linspace(0, 1, config["points"]):
             normal = layout.apply([config["length_m"],
                                    2*math.pi*config["amplitude_m"]*math.cos(2*math.pi*u), 0.])
             normal /= np.linalg.norm(normal)
@@ -173,7 +169,7 @@ def contact_interaction_path(env):
             center = origin+layout.apply([config["length_m"]*u,
                                          config["amplitude_m"]*math.sin(2*math.pi*u), 0.])
             # The authored affordance is the 25 mm high pushing contact.
-            center[2] = point[2]
+            center[2] = contact_height
             points.append((center-half[0]*normal, push_yaw))
             normals.append(normal)
         points = single_pad_tcp_path(env, points, normals)
@@ -182,18 +178,15 @@ def contact_interaction_path(env):
         # Side contact keeps both open jaws above the tabletop. Top contact
         # with the upper inner gel puts the opposite jaw below the cylinder.
         normal = layout.apply([1., 0., 0.])
-        yaw = (yaw+math.pi) % math.pi-math.pi/2
+        yaw = roll_grasp_yaw(yaw)
         point = origin-layout.apply([goal["radius_m"], 0, 0])
         points = [(point+layout.apply([goal["radius_m"]*angle, 0, 0]), yaw)
                   for angle in np.linspace(0, goal["target_rad"], 81)]
         points = single_pad_tcp_path(env, points, normal)
         points.insert(0, (points[0][0]+[0, 0, .08], yaw))
-    elif kind == "gears":
-        points.extend((point, yaw+angle) for angle in np.linspace(0, goal["input_target_rad"], 25)[1:])
     elif kind == "hang":
-        from benchmark.tasks.extra.contact_assets import asset_specs
-        specs = asset_specs()
-        mug, hook_spec = specs["extra_hanging_mug"], specs["extra_mug_hook"]
+        from benchmark.tasks.extra.contact_assets import CONTACT_GEOMETRY
+        mug, hook_spec = CONTACT_GEOMETRY["extra_hanging_mug"], CONTACT_GEOMETRY["extra_mug_hook"]
         hook = env.scene["hook"].data
         hook_rotation = _rotation(hook.root_quat_w[0].cpu().tolist())
         hook_position = hook.root_pos_w[0].cpu().numpy()
@@ -205,11 +198,11 @@ def contact_interaction_path(env):
         # the cup only after it has passed over the hook's finite upturn.
         handle_local = np.asarray(mug["handle_center_local_m"])
         grasp_local = np.asarray(mug["handle_grip_center_local_m"])
-        offset = handle_local-grasp_local
+        offset = hook_rotation.apply(handle_local-grasp_local)
         target_yaw = hook_rotation.as_euler("xyz")[2]
         direction = hook_rotation.apply([0, 1, 0])
-        entry = origin+layout.apply(grasp_local)+np.array([0, 0, .10])
         grasp = origin+layout.apply(grasp_local)
+        entry = grasp+np.array([0, 0, .10])
         raised = grasp+np.array([0, 0, .11])
         half_height = mug["handle_inner_ellipse_radii_xz_m"][1]
         # Pass the entire upturn through the hole and move past the tip.
@@ -224,11 +217,15 @@ def contact_interaction_path(env):
         # Align the carried handle plane with the shaft before insertion;
         # retaining the pickup yaw can sweep the bowl into the hook.
         points.extend((p, target_yaw) for p in (
-            prethread_center-hook_rotation.apply(offset),
-            cross_center-hook_rotation.apply(offset), lower_center-hook_rotation.apply(offset),
-            lower_center-hook_rotation.apply(offset)-direction*.07+[0, 0, .08]))
-    elif kind == "slip":
-        points.extend([(point+[0, 0, .10], yaw)]*2)
+            prethread_center-offset, cross_center-offset, lower_center-offset,
+            lower_center-offset-direction*.07+[0, 0, .08]))
+    else:
+        point = grasp_point(env)
+        points = [(point+[0, 0, .10], yaw), (point, yaw)]
+        if kind == "gears":
+            points.extend((point, yaw+angle) for angle in np.linspace(0, goal["input_target_rad"], 25)[1:])
+        elif kind == "slip":
+            points.extend([(point+[0, 0, .10], yaw)]*2)
     return points
 
 
@@ -246,8 +243,6 @@ def single_pad_tcp_path(env, path, inward_normal):
     normals = np.asarray(inward_normal)
     if normals.shape == (3,):
         normals = np.broadcast_to(normals, (len(path), 3))
-    if normals.shape != (len(path), 3) or not np.isfinite(normals).all():
-        raise ValueError("One finite inward normal is required per surface waypoint")
     for (point, yaw), quaternion, normal in zip(path, path_quaternions(env, path), normals):
         rotation = _rotation(quaternion)
         offsets = [rotation.apply(offset) for offset in local]
@@ -266,9 +261,9 @@ def contact_obstacle_paths(env, *, free_motion=False, payload=False):
     """
     obstacles = ["/World/envs/env_0/Table"]
     kind = env.task["episode_config"]["task_type"]
-    payload_name = "knife" if getattr(env, "cutting", None) is not None else "mechanism"
+    payload_name = "knife" if env.cutting is not None else "mechanism"
     for name, spec in env.task["objects"].items():
-        if spec.get("reset_frame") == "robot_hand" or (payload and name == payload_name):
+        if spec["reset_frame"] == "robot_hand" or (payload and name == payload_name):
             continue
         if spec["asset_kind"] == "articulation":
             allowed = () if free_motion else (("Plunger",) if kind == "press_slide" and name == "mechanism"
@@ -283,34 +278,40 @@ def contact_obstacle_paths(env, *, free_motion=False, payload=False):
 
 def check_reachability(env):
     """Check sampled IK; report separately what continuous collision work remains."""
+    from copy import deepcopy
     import numpy as np
     import torch
     from curobo.inverse_kinematics import InverseKinematics, InverseKinematicsCfg
     from curobo.types import DeviceCfg, GoalToolPose
     from benchmark.backends.gsmini.workspace import grasp_poses, read_collision_world
     from benchmark.backends.gsmini.sensors import planner_robot
+    from benchmark.tasks.extra.registry import IMPLEMENTATIONS
 
+    kind = env.task["episode_config"]["task_type"]
     path = interaction_path(env)
-    if env.task["episode_config"]["task_type"] == "contour":
+    if kind == "contour":
         path, normals = contour_tcp_path(env, path)
         first, yaw = path[0]
         path = [(first-normals[0]*0.011+[0,0,0.08], yaw), (first-normals[0]*0.001,yaw), *path]
-    if env.task["episode_config"]["task_type"] == "door":
+    if kind == "door":
         last, yaw = path[-1]
         path.append((last+[0, 0, 0.08], yaw))  # Open fingers, then retreat after opening.
     # All contact phases permit only the intended target bodies. Include the
     # table and each other link as real obstacles, rather than disabling collisions.
     obstacles = contact_obstacle_paths(env)
     world = read_collision_world(env, obstacle_paths=tuple(obstacles))
+    continuous = IMPLEMENTATIONS[kind].native_history
+    # Both checks use the same physical snapshot. Give IK its own mutable scene
+    # when the trajectory planner will need the original after IK is destroyed.
+    ik_world = deepcopy(world) if continuous else world
     solver = InverseKinematics(InverseKinematicsCfg.create(
-        robot=planner_robot(env), scene_model=world, device_cfg=DeviceCfg(device=env.device),
+        robot=planner_robot(env), scene_model=ik_world, device_cfg=DeviceCfg(device=env.device),
         random_seed=env.seed_value, max_batch_size=max(64, len(path))))
-    rows = []
     try:
-        positions = torch.as_tensor(np.stack([position for position, _ in path]), device=env.device, dtype=torch.float32)
-        quaternions = path_quaternions(env, path)
-        pose = grasp_poses(env, positions, env_ids=slice(0,1), quaternion=quaternions)
-        result = solver.solve_pose(GoalToolPose.from_poses({"panda_hand": pose}))
+        positions = torch.as_tensor(np.stack([position for position, _ in path]),
+                                    device=env.device, dtype=torch.float32)
+        hand_poses = grasp_poses(env, positions, env_ids=slice(0, 1), quaternion=path_quaternions(env, path))
+        result = solver.solve_pose(GoalToolPose.from_poses({"panda_hand": hand_poses}))
         valid = result.success.reshape(len(path), -1).any(dim=-1).cpu().tolist()
         rows = [{"waypoint": i, "position_m": path[i][0].tolist(), "reachable": ok} for i, ok in enumerate(valid)]
     finally:
@@ -320,30 +321,23 @@ def check_reachability(env):
               "obstacles": obstacles, "continuous_trajectory": {"passed": False, "status": "not_run"},
               "payload_collision": {"passed": False, "status": "not_required"},
               "collision_limitations": "Obstacles are a native pose snapshot; moving gear sweeps and intentional contact require native execution"}
-    if native_history_kind(env.task["episode_config"]["task_type"]):
-        report.update(check_continuous_reachability(env, path, obstacles))
+    if continuous:
+        report.update(_check_continuous_hand_poses(env, world, hand_poses))
         report["passed"] &= report["continuous_trajectory"]["passed"]
-        if env.task["episode_config"]["task_type"] in {"hang", "stand"}:
+        if kind in {"hang", "stand"}:
             report["passed"] &= report["payload_collision"]["passed"]
     return report
 
 
-def check_continuous_reachability(env, path, obstacles):
-    """Plan connected joint trajectories; attach the mug during free transport.
-
-    Intended contact bodies are omitted from the robot obstacle world. The mug
-    is sphere-fit during transport, then native probes must validate hook contact.
-    This diagnostic does not certify exact geometry or arbitrary executed paths.
-    """
-    import numpy as np
+def _check_continuous_hand_poses(env, world, hand_poses):
+    """Plan through the sampled hand poses, attaching the payload during transport."""
     import torch
     from curobo.types import GoalToolPose, JointState, Pose
     from curobo.sphere_fit import SphereFitType
-    from benchmark.backends.gsmini.workspace import grasp_poses, read_collision_world
-    from benchmark.backends.gsmini.motion import _attach_payload_spheres, _create_motion_planner, _planner_joint_state, _plan_nearest_branch
+    from benchmark.backends.gsmini.workspace import read_collision_world
+    from benchmark.backends.gsmini.motion import _create_motion_planner, _planner_joint_state, _plan_nearest_branch
 
     kind = env.task["episode_config"]["task_type"]
-    world = read_collision_world(env, obstacle_paths=tuple(obstacles))
     from benchmark.backends.gsmini.sensors import planner_robot
     planner = _create_motion_planner(env, env.seed_value, world,
         robot_config=lambda value: planner_robot(value, attached_sphere_count=16))
@@ -352,11 +346,9 @@ def check_continuous_reachability(env, path, obstacles):
         current = _planner_joint_state(env.scene["robot"], planner)
         # Keep every contact waypoint: shortcuts across a curved path do not
         # establish continuous access to its intermediate contact configurations.
-        quaternions = path_quaternions(env, path)
-        for index, (position, _) in enumerate(path):
-            target = torch.as_tensor(np.asarray(position)[None], device=env.device, dtype=torch.float32)
-            pose = grasp_poses(env, target, env_ids=slice(0, 1), quaternion=[quaternions[index]])
-            plan = _plan_nearest_branch(planner, GoalToolPose.from_poses({"panda_hand": pose}), current)
+        for index in range(len(hand_poses)):
+            goal = GoalToolPose.from_poses({"panda_hand": hand_poses[index]})
+            plan = _plan_nearest_branch(planner, goal, current)
             ok = plan is not None and bool(plan.success.all())
             segments.append({"waypoint": index, "passed": ok})
             if not ok:
@@ -372,7 +364,7 @@ def check_continuous_reachability(env, path, obstacles):
                 if not geometry.objects:
                     raise RuntimeError("Missing attached task-object collision geometry")
                 manager = planner.attachment_manager
-                _attach_payload_spheres(manager, manager.attach, current, list(geometry.objects),
+                manager.attach(current, list(geometry.objects),
                     num_spheres=16, sphere_fit_type=SphereFitType.VOXEL,
                     world_objects_pose_offset=Pose.from_list([0, 0, 0, 1, 0, 0, 0], planner.device_cfg))
                 payload = {"passed": False, "status": "transport_in_progress", "sphere_count": 16,
@@ -385,12 +377,9 @@ def check_continuous_reachability(env, path, obstacles):
                 if kind == "stand":
                     payload.update(contact_phase="Native probes must establish controlled end-cap seating and release",
                                    limitation="Sphere fit bounds nominal rod transport; native contact and load history remain required")
-    except Exception:
-        return {"continuous_trajectory": {"passed": False, "segments": segments, "error": traceback.format_exc()},
-                "payload_collision": payload}
     finally:
         planner.destroy()
-    return {"continuous_trajectory": {"passed": len(segments) == len(path) and all(s["passed"] for s in segments),
+    return {"continuous_trajectory": {"passed": len(segments) == len(hand_poses) and all(s["passed"] for s in segments),
             "segments": segments, "scope": "Connected collision-checked trajectories through every nominal contact waypoint"},
             "payload_collision": payload}
 
@@ -418,27 +407,23 @@ def contour_tcp_path(env, path):
 
 
 def path_quaternions(env, path):
+    import numpy as np
     from scipy.spatial.transform import Rotation
-    quaternions = []
+
+    angles = np.zeros((len(path), 3))
+    angles[:, 0] = [yaw for _, yaw in path]
     task_type = env.task["episode_config"]["task_type"]
-    switch = task_type == "switch"
-    initial = env.initial_state.get("joint_position", 0.0)
-    for i, (_, yaw) in enumerate(path):
-        if task_type == "hang":
-            # Top-down handle-tube pinch: close across the handle loop (the
-            # mug's Y axis) so both sensor cases stay clear of the body.
-            rotation = Rotation.from_euler("z", yaw)*Rotation.from_euler("x", math.pi)
-        else:
-            tilt = initial + math.radians(40)*max(0,i-1)/max(1,len(path)-2) if switch else 0.0
-            if task_type == "stand" and i >= 3:
-                tilt = -math.pi/2
-            rotation = Rotation.from_euler("z", yaw)*Rotation.from_euler("y", tilt)
-            if switch:
-                rotation *= Rotation.from_euler("z", -math.pi/2)
-            rotation *= Rotation.from_euler("x", math.pi)
-        x,y,z,w = rotation.as_quat()
-        quaternions.append([w,x,y,z])
-    return quaternions
+    if task_type == "switch":
+        angles[:, 1] = (env.initial_state["joint_position"]
+                        + math.radians(40)*np.maximum(0, np.arange(len(path))-1)/max(1, len(path)-2))
+        angles[:, 2] = -math.pi/2
+        rotation = Rotation.from_euler("ZYZ", angles)*Rotation.from_euler("x", math.pi)
+    else:
+        if task_type == "stand":
+            angles[3:, 1] = -math.pi/2
+        angles[:, 2] = math.pi
+        rotation = Rotation.from_euler("ZYX", angles)
+    return rotation.as_quat(scalar_first=True).tolist()
 
 
 def tcp_pose_error(env, position, quaternion):
@@ -486,9 +471,10 @@ class ContactMotion:
     Never writes any body's pose or joint state.
     """
 
-    def __init__(self, env):
+    def __init__(self, env, app):
         from benchmark.backends.gsmini.motion import _make_pose_controller
         self.env = env
+        self.app = app
         self.controller = _make_pose_controller(env)
         self.pivoting = False
         self.support_correction_m = 0.0
@@ -498,10 +484,11 @@ class ContactMotion:
         self.contact_force_target_n = 0.1
         self.contact_force_limit_n = None
         self.previous_grip_gap_z = None
+        self.cup_carry_servo = False
 
     def _prepare_step(self):
         """Apply shared contact feedback before the next robot step."""
-        if getattr(self, "cup_carry_servo", False) and self.env.expert_phase in (1, 2):
+        if self.cup_carry_servo and self.env.expert_phase in (1, 2):
             from benchmark.tasks.extra import gsmini_contact as extra_contact
             state = extra_contact._state(self.env)
             extra_contact._housing_load(state)
@@ -512,12 +499,11 @@ class ContactMotion:
         for _ in range(math.ceil(duration/self.env.step_dt)):
             self.step()
 
-    def move_planned(self, position, yaw, *, duration=1., quaternion=None,
-                     converge=True, rotation_tolerance=.05, payload=False, repeat_factor=1):
+    def move_planned(self, position, yaw, *, quaternion=None,
+                     rotation_tolerance=.05, payload=False, repeat_factor=1):
         """Execute cuRobo's joint samples; hold that endpoint for pose arrival.
 
-        ``duration`` is accepted for compatibility with ``move``; trajectory
-        timing follows the planned joint samples and ``repeat_factor``.
+        Timing follows the planned joint samples and ``repeat_factor``.
         This covers free approach/transport against measured obstacle geometry.
         An attached object uses 16 fitted spheres. Local contact servo and
         moving obstacle sweeps remain outside this collision-planning scope.
@@ -525,20 +511,13 @@ class ContactMotion:
         import torch
         from benchmark.backends.gsmini.workspace import grasp_poses, read_collision_world
         from benchmark.backends.gsmini.sensors import planner_robot
-        from benchmark.backends.gsmini.motion import _attach_payload_spheres, _create_motion_planner, _planner_joint_state, _plan_pose
+        from benchmark.backends.gsmini.motion import _create_motion_planner, _planner_joint_state, _plan_pose
 
         env = self.env
-        cutting_payload = payload and getattr(env, "cutting", None) is not None
+        cutting_payload = payload and env.cutting is not None
         payload_name = "knife" if cutting_payload else "mechanism"
         q = quaternion if quaternion is not None else [0, math.cos(yaw/2), math.sin(yaw/2), 0]
-        if not converge or rotation_tolerance is None or not 0 < rotation_tolerance < math.pi:
-            raise ValueError("Planned contact motion requires position and rotation arrival checks")
         obstacles = contact_obstacle_paths(env, free_motion=True, payload=payload)
-        row = {"status": "planning", "payload": payload, "obstacles": obstacles,
-                "scope": "Executed free-motion joint plan against measured static obstacles; contact servo and moving sweeps are not certified"}
-        if not hasattr(self, "planned_segments"):
-            self.planned_segments = []
-        self.planned_segments.append(row)
         planner, attached = None, False
         try:
             world = read_collision_world(env, obstacle_paths=tuple(obstacles))
@@ -561,25 +540,19 @@ class ContactMotion:
                     raise RuntimeError("Missing measured attached-object collision geometry")
                 manager = planner.attachment_manager
                 attached = True  # Detach even if fitting fails after partial attachment.
-                _attach_payload_spheres(manager, manager.attach,
+                manager.attach(
                     _planner_joint_state(env.scene["robot"], planner), list(geometry.objects),
                     num_spheres=16, sphere_fit_type=SphereFitType.VOXEL,
                     world_objects_pose_offset=Pose.from_list([0, 0, 0, 1, 0, 0, 0], planner.device_cfg))
-                row["payload_geometry"] = [item.name for item in geometry.objects]
-                row["payload_sphere_count"] = 16
-                row["payload_limitation"] = "VOXEL sphere fit approximates geometry; exact handle-hole clearance is not certified"
             target = torch.as_tensor(position, device=env.device, dtype=torch.float32).reshape(1, 3)
             goal = grasp_poses(env, target, quaternion=q)
             if payload and env.task["episode_config"]["task_type"] == "slip":
                 from curobo.types import ToolPoseCriteria
                 planner.update_tool_pose_criteria({"panda_hand": ToolPoseCriteria.linear_motion(
                     axis="z", non_terminal_scale=10., project_distance_to_goal=False)})
-            app = getattr(self, "app", None)
-            if app is None:
-                import omni.kit.app
-                app = omni.kit.app.get_app()
+            app = self.app
             reached, distance, angle = 0, math.inf, math.inf
-            arrival_during_plan=cutting_payload and env.task["episode_config"].get("food") in {"banana","baguette_1","parsnip","potato","zucchini_1"}
+            arrival_during_plan=cutting_payload and env.task["episode_config"]["food"] in {"banana","baguette_1","parsnip","potato","zucchini_1"}
             original_step=self.step
             def checked_step():
                 nonlocal reached,distance,angle
@@ -592,7 +565,7 @@ class ContactMotion:
             try:
                 _plan_pose(_MotionTrajectoryEnvironment(self),app,planner,env.action,goal,
                            "contact_transport" if payload else "contact_approach",
-                           settle_seconds=0. if cutting_payload and env.task["episode_config"].get("food") in {"carrot","cucumber_7","banana","baguette_1","parsnip","potato","zucchini_1"} else .1,
+                           settle_seconds=0. if cutting_payload and env.task["episode_config"]["food"] in {"carrot","cucumber_7","banana","baguette_1","parsnip","potato","zucchini_1"} else .1,
                            repeat_factor=repeat_factor,interpolate_repeats=payload)
             finally:
                 self.step=original_step
@@ -603,11 +576,7 @@ class ContactMotion:
                     break
                 checked_step()
             if reached < 2:
-                raise RuntimeError(f"Planned robot motion did not reach its physical target: error={distance:.4f} m, angle={angle:.4f} rad")
-            row.update(status="executed", position_error_m=distance, rotation_error_rad=angle)
-        except Exception as exc:
-            row.update(status="failed", error=str(exc))
-            raise
+                raise GoalNotReached(f"Planned robot motion did not reach its physical target: error={distance:.4f} m, angle={angle:.4f} rad")
         finally:
             if planner is not None:
                 try:
@@ -633,8 +602,7 @@ class ContactMotion:
 
             start_position = env.scene["ee_frame"].data.target_pos_w[:,0].clone()
             start_quaternion = env.scene["ee_frame"].data.target_quat_w[0,0].cpu().numpy()
-            orientations = Rotation.from_quat([start_quaternion[[1,2,3,0]],
-                                               [q[1],q[2],q[3],q[0]]])
+            orientations = Rotation.from_quat([start_quaternion, q], scalar_first=True)
             rotation_path = Slerp([0.,1.],orientations)
         error, angle, reached, confirmed = math.inf, math.inf, 0, 0
         for index in range(budget):
@@ -644,12 +612,12 @@ class ContactMotion:
                 fraction = min(1.,(index+1)/minimum)
                 fraction = fraction**3*(10.-15.*fraction+6.*fraction**2)
                 target_position = start_position+(positions-start_position)*fraction
-                target_quaternion = rotation_path(fraction).as_quat()[[3,0,1,2]].tolist()
+                target_quaternion = rotation_path(fraction).as_quat(scalar_first=True).tolist()
             if self.pivoting:
                 target_position[:,2] += self.support_correction_m
             if self.surface_normal is not None:
                 target_position += target_position.new_tensor(self.surface_normal)*self.normal_correction_m
-            if (getattr(env, "expert_phase", 0) >= 1
+            if (env.expert_phase >= 1
                     and env.task["episode_config"]["task_type"] == "press_slide"):
                 # Break static shear indeterminacy through recorded robot motion.
                 layout = _rotation(env.reset_poses["mechanism"]["quaternion_wxyz"])
@@ -660,16 +628,17 @@ class ContactMotion:
             # Curved sliding contact needs enough wrist response to keep its
             # normal aligned. Free approach retains the smaller IK increment.
             max_step = .04
-            if (getattr(env, "expert_phase", 0) >= 2
+            if (env.expert_phase >= 2
                     and env.task["episode_config"]["task_type"] == "push"):
                 max_step = .12 if env.progress.furthest_u < .5 else .16
-            target = _hand_pose_joint_target(env, self.controller, goal,
+            target = _hand_pose_joint_target(self.controller, goal,
                                             max_joint_step=max_step, center_joints=center_joints)
             env.action[:, :arm.action_dim] = arm.position_actions(target)
             result = self.step()
-            error = float(torch.linalg.vector_norm(env.scene["ee_frame"].data.target_pos_w[:,0]-target_position))
             if rotation_tolerance is not None:
                 error, angle = tcp_pose_error(env, target_position, target_quaternion)
+            elif converge:
+                error = float(torch.linalg.vector_norm(env.scene["ee_frame"].data.target_pos_w[:,0]-target_position))
             if converge:
                 arrived = error < 0.003 and (rotation_tolerance is None or angle < rotation_tolerance)
                 reached = reached+1 if arrived else 0
@@ -715,7 +684,7 @@ def inspect_reset(env):
     """Check native PhysX mechanics and the actual table collision surface."""
     import numpy as np
     import torch
-    import omni.physx
+    from benchmark.tasks.extra.contact_assets import tabletop_height
     from pxr import Gf, Usd, UsdGeom, UsdPhysics, UsdShade
     from isaaclab.sim import get_current_stage
 
@@ -730,7 +699,7 @@ def inspect_reset(env):
         if not np.isfinite(inertia).all() or (np.linalg.eigvalsh(inertia) <= 0).any():
             errors.append(f"{name}: invalid native inertia")
         root = asset.data.root_pos_w[0].cpu().numpy()
-        if spec["asset_kind"] == "articulation" or spec.get("kinematic") or spec.get("fixed_mount"):
+        if spec["asset_kind"] == "articulation" or spec["kinematic"] or spec["fixed_mount"]:
             requested = np.array(env.reset_poses[name]["position"])
             if np.linalg.norm(root-requested) > 0.001:
                 errors.append(f"{name}: fixed base did not retain its seeded transform")
@@ -741,7 +710,7 @@ def inspect_reset(env):
                    gravity_disabled=view.get_disable_gravities().cpu().tolist())
         if np.any(row["gravity_disabled"]):
             errors.append(f"{name}: task-body gravity is disabled")
-        if spec["asset_kind"] == "rigid" and not spec.get("kinematic"):
+        if spec["asset_kind"] == "rigid" and not spec["kinematic"]:
             linear = float(torch.linalg.vector_norm(asset.data.root_lin_vel_w[0]))
             angular = float(torch.linalg.vector_norm(asset.data.root_ang_vel_w[0]))
             row["settling"] = {"linear_speed_m_s": linear, "angular_speed_rad_s": angular,
@@ -760,7 +729,7 @@ def inspect_reset(env):
                        joint_velocities=asset.data.joint_vel.cpu().tolist(), limits=limits.cpu().tolist(),
                        joint_stiffness_si=view.get_dof_stiffnesses().cpu().tolist(),
                        joint_damping_si=view.get_dof_dampings().cpu().tolist())
-            for joint, passive in spec.get("passive_actuators", {}).items():
+            for joint, passive in spec["passive_actuators"].items():
                 j = asset.joint_names.index(joint)
                 for label in ("stiffness", "damping"):
                     if not math.isclose(row[f"joint_{label}_si"][0][j], passive[label], rel_tol=1e-5, abs_tol=1e-7):
@@ -774,14 +743,8 @@ def inspect_reset(env):
     if env.progress.result["success"]:
         errors.append("task is already successful at reset")
     # Raycast only the table; visual bounds include its raised edge.
-    table_hits = []
-    def hit(item):
-        if "/Table/" in item.collision:
-            table_hits.append(float(item.position[2]))
-        return True
-    position = env.reset_poses["mechanism"]["position"]
-    omni.physx.get_physx_scene_query_interface().raycast_all((position[0],position[1],1.0), (0,0,-1), 1.0, hit)
-    if not table_hits:
+    table_z = tabletop_height(env.reset_poses["mechanism"]["position"])
+    if table_z is None:
         errors.append("missing physical tabletop at reset position")
     stage = get_current_stage()
     bounds = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render", "proxy", "guide"])
@@ -808,8 +771,7 @@ def inspect_reset(env):
                 continue
             lower, upper = local_bounds.GetMin(), local_bounds.GetMax()
             matrix = transforms.GetLocalToWorldTransform(prim)*transforms.GetLocalToWorldTransform(body).GetInverse()
-            corners = [matrix.Transform(Gf.Vec3d(x,y,z)) for x in (lower[0],upper[0])
-                       for y in (lower[1],upper[1]) for z in (lower[2],upper[2])]
+            corners = [matrix.Transform(Gf.Vec3d(*point)) for point in bounds_corners((lower, upper))]
             minimum_z = float((rotation.apply(np.array(corners))+position)[:,2].min())
             support_geometry = {}
             if spec["type"] == "extra_roll_can" and prim.GetName() == "Collision":
@@ -818,8 +780,8 @@ def inspect_reset(env):
                 minimum_z, support_geometry = roll_collision_support(prim, matrix, rotation, position, spec["scale"])
                 if not support_geometry["matches_declared_geometry"]:
                     errors.append(f"{prim.GetPath()}: cylinder support differs from collision geometry")
-            if table_hits and minimum_z < max(table_hits)-0.001:
-                errors.append(f"{prim.GetPath()}: penetrates tabletop by {max(table_hits)-minimum_z:.6f} m")
+            if table_z is not None and minimum_z < table_z-0.001:
+                errors.append(f"{prim.GetPath()}: penetrates tabletop by {table_z-minimum_z:.6f} m")
             material, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial("physics")
             physics = UsdPhysics.MaterialAPI(material.GetPrim()) if material else None
             colliders.append({"path": str(prim.GetPath()), "body": body.GetName(), "minimum_z_m": minimum_z,
@@ -841,11 +803,11 @@ def inspect_reset(env):
         "native_rest_offsets_m": robot.get_rest_offsets().cpu().tolist()}
     penetration = {"passed": False, "status": "not_measured",
                    "scope": "Only collider support bounds versus the physical tabletop were checked"}
-    runtime = getattr(env, "contact_runtime", None)
+    runtime = env.contact_runtime
     if runtime is not None:
         penetration = runtime.penetration_report()
         if not penetration["passed"]:
             errors.append("native initial contact penetration exceeds the reset tolerance")
     return {"passed": not errors, "errors": errors, "assets": assets, "robot_contacts": robot_contact,
             "native_initial_penetration": penetration,
-            "table_surface_m": max(table_hits) if table_hits else None, "state": state}
+            "table_surface_m": table_z, "state": state}

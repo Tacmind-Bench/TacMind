@@ -7,6 +7,7 @@ from itertools import product
 import json
 
 from benchmark.catalog import ASSETS
+from benchmark.scene.collision_geometry import bounds_corners
 
 
 @lru_cache(maxsize=1)
@@ -21,16 +22,10 @@ def configure_extra_presentation(task):
     config = presentation_profiles()
     profile = config["tasks"][str(task["task_id"])]
     task["background"] = profile["background"]
-    task["visual_profile"] = deepcopy(profile)
+    task["visual_profile"] = {"materials": deepcopy(profile["materials"])}
     task["view_contract"] = deepcopy(config["view_contract"])
-    task["reset_contract"].update(deepcopy(profile.get("reset_overrides", {})))
-    for name, spec in task["objects"].items():
-        spec.update(deepcopy(profile.get("object_poses", {}).get(name, {})))
+    for spec in task["objects"].values():
         spec["view_bounds_local_m"] = config["asset_bounds"][spec["type"]]["bounds_m"]
-
-
-def bounds_corners(bounds):
-    return list(product(*zip(*bounds)))
 
 
 def contact_sweep_points(task, poses):
@@ -48,7 +43,7 @@ def contact_sweep_points(task, poses):
         spec = task["objects"]["mechanism"]
         local = np.asarray(bounds_corners(spec["view_bounds_local_m"]))
         q = poses["surface"]["quaternion_wxyz"]
-        frame = Rotation.from_quat([*q[1:], q[0]])
+        frame = Rotation.from_quat(q, scalar_first=True)
         cells = surface_cells(task)
         # Exact authored tool bounds across the raster, including withdrawal.
         tool_frame = surface_frame_field(task)
@@ -56,14 +51,14 @@ def contact_sweep_points(task, poses):
         points = np.concatenate((points,points+[0.,0.,.05]))
         sweep = frame.apply(points)+poses["surface"]["position"]
         q = poses["mechanism"]["quaternion_wxyz"]
-        pickup = Rotation.from_quat([*q[1:],q[0]]).apply(local)+poses["mechanism"]["position"]
+        pickup = Rotation.from_quat(q, scalar_first=True).apply(local)+poses["mechanism"]["position"]
         return np.concatenate((sweep,pickup,pickup+[0.,0.,.12]))
     if kind not in ("push", "roll", "hang", "slip", "stand", "ram"):
         return np.empty((0, 3))
     spec, goal = task["objects"]["mechanism"], task["goals"][0]
     bounds = np.asarray(spec["view_bounds_local_m"])*spec["scale"]
     q = poses["mechanism"]["quaternion_wxyz"]
-    rotation = Rotation.from_quat((*q[1:], q[0]))
+    rotation = Rotation.from_quat(q, scalar_first=True)
     origin = np.asarray(poses["mechanism"]["position"])
     if kind == "ram":
         corners = rotation.apply(bounds_corners(bounds))+origin
@@ -83,27 +78,23 @@ def contact_sweep_points(task, poses):
         return np.concatenate((corners+pickup, corners+pickup+[0.,0.,.10],
                                target_corners+target, target_corners+target+[0.,0.,.08]))
     if kind == "hang":
-        from benchmark.tasks.extra.contact_assets import asset_specs
-        specs = asset_specs()
+        from benchmark.tasks.extra.contact_assets import CONTACT_GEOMETRY
+        hook_geometry = CONTACT_GEOMETRY["extra_mug_hook"]
         hook = poses["hook"]
         hq = hook["quaternion_wxyz"]
-        hr = Rotation.from_quat([*hq[1:], hq[0]])
-        seat = np.asarray(hook["position"])+hr.apply(specs["extra_mug_hook"]["seat_local_m"])
-        tip = np.asarray(hook["position"])+hr.apply(specs["extra_mug_hook"]["tip_local_m"])
-        mug = specs["extra_hanging_mug"]
-        handle_local = np.asarray(mug["handle_center_local_m"])
-        grasp_local = handle_local+np.array([mug["handle_ellipse_radii_m"][0], 0., 0.])
+        hr = Rotation.from_quat(hq, scalar_first=True)
+        seat = np.asarray(hook["position"])+hr.apply(hook_geometry["seat_local_m"])
+        tip = np.asarray(hook["position"])+hr.apply(hook_geometry["tip_local_m"])
+        mug = CONTACT_GEOMETRY["extra_hanging_mug"]
+        handle_offset = rotation.apply(mug["handle_center_local_m"])
         direction = rotation.apply([0., 1., 0.])
-        entry = origin+rotation.apply(grasp_local)+[0., 0., .10]
-        raised = origin+rotation.apply(grasp_local)+[0., 0., .11]
         cross_center = np.asarray([tip[0], tip[1], tip[2]+.017])
         prethread_center = cross_center-direction*.10
         lower_center = np.asarray([tip[0], tip[1],
             seat[2]+mug["handle_inner_ellipse_radii_xz_m"][1]+.0002])
-        roots = [origin, entry-rotation.apply(grasp_local), raised-rotation.apply(grasp_local),
-                 prethread_center-rotation.apply(handle_local),
-                 cross_center-rotation.apply(handle_local),
-                 lower_center-rotation.apply(handle_local)]
+        roots = [origin, origin+[0., 0., .10], origin+[0., 0., .11],
+                 prethread_center-handle_offset, cross_center-handle_offset,
+                 lower_center-handle_offset]
         vertices = rotation.apply(bounds_corners(bounds))
         return np.concatenate([vertices+position for position in roots])
     if kind == "slip":
@@ -114,8 +105,8 @@ def contact_sweep_points(task, poses):
         xy = radial+extent[2]*np.sin(tilt)+goal["max_hand_translation_m"]
         z = extent[2]+radial*np.sin(tilt)
         local = np.asarray(bounds_corners([[-xy, -xy, -z], [xy, xy, z]]))
-        return np.concatenate((rotation.apply(local)+origin,
-                               rotation.apply(local)+origin+[0., 0., .1]))
+        corners = rotation.apply(local)+origin
+        return np.concatenate((corners, corners+[0., 0., .1]))
     if kind == "push":
         # The free block can yaw while being pushed. Its XY circumradius
         # bounds every orientation; the rectangle bounds the entire S curve.
@@ -139,24 +130,36 @@ def contact_sweep_points(task, poses):
     return rotation.apply(bounds_corners(bounds))+origin
 
 
-def layout_frame_report(task, poses):
-    """Conservative complete-asset bounds, including in-hand tools, before spawn."""
+def _object_view_points(task, poses, name):
     import numpy as np
     from scipy.spatial.transform import Rotation
+
+    spec = task["objects"][name]
+    pose = poses[name]
+    rotation = Rotation.from_quat(pose["quaternion_wxyz"], scalar_first=True)
+    local = np.asarray(bounds_corners(spec["view_bounds_local_m"])) * spec["scale"]
+    points = rotation.apply(local) + pose["position"]
+    if name == "mechanism":
+        points = np.concatenate((points, contact_sweep_points(task, poses)))
+    return points
+
+
+def required_reset_range_report(task):
+    presentation_task = task["scene_template"]["task_id"] if "scene_template" in task else task["task_id"]
+    return reset_range_frame_report(task) if presentation_task >= 10 else None
+
+
+def layout_frame_report(task, poses, *, full_range=None):
+    """Conservative complete-asset bounds, including in-hand tools, before spawn."""
     from benchmark.scene.cameras import camera_frame_report
 
     rows = {}
-    for name, spec in task["objects"].items():
-        q = poses[name]["quaternion_wxyz"]
-        rotation = Rotation.from_quat((*q[1:], q[0]))
-        local = np.asarray(bounds_corners(spec["view_bounds_local_m"]))*spec["scale"]
-        points = rotation.apply(local)+poses[name]["position"]
-        if name == "mechanism":
-            points = np.concatenate((points, contact_sweep_points(task, poses)))
+    for name in task["objects"]:
+        points = _object_view_points(task, poses, name)
         rows[name] = camera_frame_report(points, base_position=task["robot_base_pos"],
             base_rotation=task["robot_base_ori"], border=task["view_contract"]["border_fraction"])
-    presentation_task = task.get("scene_template", {}).get("task_id", task.get("task_id", -1))
-    full_range = reset_range_frame_report(task) if presentation_task >= 10 else None
+    if full_range is None:
+        full_range = required_reset_range_report(task)
     return {"passed": all(r["passed"] for r in rows.values())
                       and (full_range is None or full_range["passed"]),
             "objects": rows, "full_reset_range": full_range}
@@ -176,26 +179,15 @@ def reset_range_frame_report(task):
     anchor = np.asarray(task["objects"][task["obj_of_interest"][0]]["initial_position"])
     widths = np.asarray(task["reset_contract"]["xy_jitter_m"], dtype=float)
     yaw = float(task["reset_contract"]["yaw_jitter_rad"])
-    if widths.shape != (2,) or not np.isfinite([*widths, yaw]).all() or min(*widths, yaw) < 0:
-        raise ValueError("Extra reset jitter must be finite and nonnegative")
     poses = {}
     for name, spec in task["objects"].items():
-        q = spec.get("initial_quat")
-        if q is None:
-            angle = spec.get("initial_yaw_rad", 0.)/2
-            q = [np.cos(angle), 0., 0., np.sin(angle)]
-        poses[name] = {"position": spec["initial_position"], "quaternion_wxyz": q}
+        poses[name] = {"position": spec["initial_position"], "quaternion_wxyz": spec["initial_quat"]}
     rows, unchecked = {}, []
     for name, spec in task["objects"].items():
-        if spec.get("reset_frame") == "robot_hand":
+        if spec["reset_frame"] == "robot_hand":
             unchecked.append(name)
             continue
-        q = poses[name]["quaternion_wxyz"]
-        rotation = Rotation.from_quat([*q[1:], q[0]])
-        local = np.asarray(bounds_corners(spec["view_bounds_local_m"]))*spec["scale"]
-        points = rotation.apply(local)+poses[name]["position"]
-        if name == "mechanism":
-            points = np.concatenate((points, contact_sweep_points(task, poses)))
+        points = _object_view_points(task, poses, name)
         start = Rotation.from_euler("z", -yaw).apply(points-anchor)+anchor
         extrema = sweep_vertices(start, {"axis": np.array([0., 0., 1.]),
             "pivot_m": anchor, "angle_rad": 2*yaw}, task)
@@ -220,14 +212,13 @@ def hang_affordance_view_report(task, poses, surfaces):
     import numpy as np
     from scipy.spatial.transform import Rotation
     from benchmark.scene.cameras import CAMERAS, camera_frame_report
-    from benchmark.tasks.extra.contact_assets import asset_specs
+    from benchmark.tasks.extra.contact_assets import CONTACT_GEOMETRY
 
-    specs = asset_specs()
-    mug, hook = specs["extra_hanging_mug"], specs["extra_mug_hook"]
+    mug, hook = CONTACT_GEOMETRY["extra_hanging_mug"], CONTACT_GEOMETRY["extra_mug_hook"]
     def transform(name, points):
         pose = poses[name]
         q = pose["quaternion_wxyz"]
-        return Rotation.from_quat([*q[1:], q[0]]).apply(points)+pose["position"]
+        return Rotation.from_quat(q, scalar_first=True).apply(points)+pose["position"]
     center = np.asarray(mug["handle_center_local_m"])
     rx, rz = mug["handle_inner_ellipse_radii_xz_m"]
     theta = np.arange(64)*2*np.pi/64
@@ -323,7 +314,7 @@ def apply_extra_materials(env):
                         UsdShade.Tokens.strongerThanDescendants)
                 elif rule.get("source_normal_map"):
                     apply_source_normal_map(prim, ASSETS/rule["source_normal_map"],
-                                            rule.get("source_normal_strength", .12))
+                                            rule["source_normal_strength"])
 
 
 def articulation_sweep(env, root):
@@ -464,13 +455,11 @@ def native_view_report(env):
     if env.cutting is not None:
         allowed = [f"/World/envs/env_0/{name}/" for name in env.cutting.names]
     surfaces = visual_surfaces(env)
-    targets = [(path, triangles) for path,triangles in surfaces
-               if any((path+"/").startswith(prefix) for prefix in allowed)]
     for offset in ((0,0,0), (0,.003,0), (0,-.003,0), (0,0,.003), (0,0,-.003)):
         vector = target+offset-origin
         distance = float(np.linalg.norm(vector))
         hits = visible_surface_hits(surfaces, origin, vector/distance, distance+.01)
-        target_hit = bool(visible_surface_hits(targets, origin, vector/distance, distance+.01))
+        target_hit = any((path+"/").startswith(tuple(allowed)) for _, path in hits)
         first = min(hits, default=(None, ""))
         rays.append({"first_distance_m": first[0], "first_collider": first[1],
                      "intersects_affordance": target_hit,
@@ -501,14 +490,14 @@ def native_view_report(env):
 
 
 def visual_surfaces(env):
-    """Rendered triangles at current native poses, cached in rigid-body frames."""
+    """Rendered meshes at current native poses, cached in rigid-body frames."""
     import numpy as np
     import trimesh
     from pxr import Usd, UsdGeom, UsdPhysics
     from benchmark.scene.collision_geometry import mesh_geometry
     from benchmark.tasks.extra.interaction import _rotation
 
-    if not hasattr(env, "_visual_surface_cache"):
+    if env._visual_surface_cache is None:
         rows = []
         transforms = UsdGeom.XformCache()
         for name in [*env.task["objects"], "robot", "table"]:
@@ -545,33 +534,33 @@ def visual_surfaces(env):
                     matrix *= transforms.GetLocalToWorldTransform(body).GetInverse()
                     index = env.scene[name].body_names.index(body.GetName())
                 mesh.apply_transform(np.asarray(matrix).T)
-                rows.append((str(prim.GetPath()), name, index, mesh.triangles.copy()))
+                rows.append((str(prim.GetPath()), name, index, mesh))
         env._visual_surface_cache = rows
     result = []
-    for path, name, index, triangles in env._visual_surface_cache:
+    for path, name, index, mesh in env._visual_surface_cache:
         if index is not None:
             asset = env.scene[name]
             q = asset.data.body_quat_w[0,index].cpu().tolist()
             p = asset.data.body_pos_w[0,index].cpu().numpy()
-            triangles = _rotation(q).apply(triangles.reshape(-1,3)).reshape(-1,3,3)+p
-        result.append((path, triangles))
+            transform = np.eye(4)
+            transform[:3, :3] = _rotation(q).as_matrix()
+            transform[:3, 3] = p
+            mesh = mesh.copy()
+            mesh.apply_transform(transform)
+        result.append((path, mesh))
     return result
 
 
 def visible_surface_hits(surfaces, origin, direction, maximum):
-    """Broad-phase AABB followed by exact visual triangle intersections."""
+    """Intersect rendered meshes with trimesh's cached spatial index."""
     import numpy as np
-    from types import SimpleNamespace
-    from benchmark.scene.collision_geometry import _ray_distances
+    from trimesh.ray.ray_triangle import RayMeshIntersector
 
     hits = []
-    for path, triangles in surfaces:
-        low, high = triangles.min(axis=(0,1)), triangles.max(axis=(0,1))
-        inverse = np.divide(1., direction, out=np.full(3, np.inf), where=abs(direction)>1e-12)
-        a, b = (low-origin)*inverse, (high-origin)*inverse
-        if max(float(np.minimum(a,b).max()), 0)>min(float(np.maximum(a,b).min()), maximum):
-            continue
-        values = _ray_distances(SimpleNamespace(triangles=triangles), origin, direction)
-        if values and values[0]<=maximum:
-            hits.append((values[0], path))
+    for path, mesh in surfaces:
+        locations, _, _ = RayMeshIntersector(mesh).intersects_location([origin], [direction])
+        distances = (locations.reshape(-1, 3)-origin)@direction / np.dot(direction, direction)
+        first = np.round(distances[distances>0], 7).min(initial=np.inf)
+        if first<=maximum:
+            hits.append((float(first), path))
     return hits

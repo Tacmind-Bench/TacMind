@@ -1,10 +1,7 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-"""
-DETR model and criterion classes.
-"""
+"""Conditional VAE for ACT action chunks."""
 import torch
 from torch import nn
-from torch.autograd import Variable
 from .backbone import build_backbone, build_tactile_backbone
 from .transformer import build_transformer, TransformerEncoder, TransformerEncoderLayer
 
@@ -14,7 +11,7 @@ import numpy as np
 
 def reparametrize(mu, logvar):
     std = logvar.div(2).exp()
-    eps = Variable(std.data.new(std.size()).normal_())
+    eps = std.new_empty(std.shape).normal_()
     return mu + std * eps
 
 
@@ -31,39 +28,24 @@ def get_sinusoid_encoding_table(n_position, d_hid):
 
 
 class DETRVAE(nn.Module):
-    """ This is the DETR module that performs object detection """
+    """Predict a chunk of robot actions from the current observations and a latent sample."""
 
     def __init__(self, backbones, transformer, encoder, state_dim, num_queries, camera_names, tactile_names):
-        """ Initializes the model.
-        Parameters:
-            backbones: torch module of the backbone to be used. See backbone.py
-            transformer: torch module of the transformer architecture. See transformer.py
-            state_dim: robot state dimension of the environment
-            num_queries: number of object queries, ie detection slot. This is the maximal number of objects
-                         DETR can detect in a single image. For COCO, we recommend 100 queries.
-            aux_loss: True if auxiliary decoding losses (loss at each decoder layer) are to be used.
-        """
         super().__init__()
-        self.num_queries = num_queries
         self.camera_names = camera_names
         self.tactile_names = tactile_names
+        self.vectorize_backbones = False
         self.transformer = transformer
         self.encoder = encoder
         hidden_dim = transformer.d_model
         self.action_head = nn.Linear(hidden_dim, state_dim)
         self.is_pad_head = nn.Linear(hidden_dim, 1)
         self.query_embed = nn.Embedding(num_queries, hidden_dim)
-        if backbones is not None:
-            self.vision_input_proj =nn.Conv2d(backbones[0].num_channels, hidden_dim, kernel_size=1)
-            self.tactile_input_proj =nn.Conv2d(backbones[1].num_channels, hidden_dim, kernel_size=1)
-            self.backbones = nn.ModuleList(backbones)
-            self.input_proj_robot_state = nn.Linear(state_dim, hidden_dim)
-        else:
-            # input_dim = 14 + 7 # robot_state + env_state
-            self.input_proj_robot_state = nn.Linear(state_dim, hidden_dim)
-            self.input_proj_env_state = nn.Linear(7, hidden_dim)
-            self.pos = torch.nn.Embedding(2, hidden_dim)
-            self.backbones = None
+        self.vision_input_proj = nn.Conv2d(backbones[0].num_channels, hidden_dim, kernel_size=1)
+        if tactile_names:
+            self.tactile_input_proj = nn.Conv2d(backbones[1].num_channels, hidden_dim, kernel_size=1)
+        self.backbones = nn.ModuleList(backbones)
+        self.input_proj_robot_state = nn.Linear(state_dim, hidden_dim)
 
         # encoder extra parameters
         self.latent_dim = 32  # final size of latent z # TODO tune
@@ -78,123 +60,72 @@ class DETRVAE(nn.Module):
         self.latent_out_proj = nn.Linear(self.latent_dim, hidden_dim)  # project latent sample to embedding
         self.additional_pos_embed = nn.Embedding(2, hidden_dim)  # learned position embedding for proprio and latent
 
-    def forward(self, qpos, cam_image, tac_image, env_state, actions=None, is_pad=None):
-        """
-        qpos: batch, qpos_dim
-        image: batch, num_cam, channel, height, width
-        env_state: None
-        actions: batch, seq, action_dim
-        """
-        is_training = actions is not None  # train or val
-        bs, _ = qpos.shape
-        ### Obtain latent z from action sequence
-        if is_training:
-            # project action sequence to embedding dim, and concat with a CLS token
-            action_embed = self.encoder_action_proj(actions)  # (bs, seq, hidden_dim)
-            qpos_embed = self.encoder_joint_proj(qpos)  # (bs, hidden_dim)
-            qpos_embed = torch.unsqueeze(qpos_embed, axis=1)  # (bs, 1, hidden_dim)
-            cls_embed = self.cls_embed.weight  # (1, hidden_dim)
-            cls_embed = torch.unsqueeze(cls_embed, axis=0).repeat(bs, 1, 1)  # (bs, 1, hidden_dim)
-            encoder_input = torch.cat([cls_embed, qpos_embed, action_embed], axis=1)  # (bs, seq+1, hidden_dim)
-            encoder_input = encoder_input.permute(1, 0, 2)  # (seq+1, bs, hidden_dim)
-            # do not mask cls token
-            cls_joint_is_pad = torch.full((bs, 2), False).to(qpos.device)  # False: not a padding
-            is_pad = torch.cat([cls_joint_is_pad, is_pad], axis=1)  # (bs, seq+1)
-            # obtain position embedding
-            pos_embed = self.pos_table.clone().detach()
-            pos_embed = pos_embed.permute(1, 0, 2)  # (seq+1, 1, hidden_dim)
-            # query model
-            encoder_output = self.encoder(encoder_input, pos=pos_embed, src_key_padding_mask=is_pad)
-            encoder_output = encoder_output[0]  # take cls output only
-            latent_info = self.latent_proj(encoder_output)
-            mu = latent_info[:, :self.latent_dim]
-            logvar = latent_info[:, self.latent_dim:]
+    def _view_features(self, images, backbone, projection):
+        batch, views = images.shape[:2]
+        if self.vectorize_backbones:
+            # Both shared backbones use frozen batch normalization. Each view keeps its own tokens.
+            flat = images.flatten(0, 1).contiguous(memory_format=torch.channels_last)
+            features, position = backbone(flat)
+            tokens = projection(features[0]).flatten(2).unflatten(0, (batch, views))
+            return tokens.transpose(1, 2).flatten(2), position[0][:1].flatten(2).repeat(1, 1, views)
+        features, positions = [], []
+        for view in images.unbind(1):
+            values, grid = backbone(view)
+            features.append(projection(values[0]).flatten(2))
+            positions.append(grid[0].flatten(2))
+        return torch.cat(features, dim=2), torch.cat(positions, dim=2)
+
+    def forward(self, qpos, cam_image, tac_image=None, *, actions=None, is_pad=None):
+        """Encode the current views and joints, using action labels for the training latent."""
+        bs = qpos.shape[0]
+        if actions is not None:
+            cls = self.cls_embed.weight.unsqueeze(0).repeat(bs, 1, 1)
+            joints = self.encoder_joint_proj(qpos).unsqueeze(1)
+            tokens = torch.cat((cls, joints, self.encoder_action_proj(actions)), dim=1).transpose(0, 1)
+            # CLS and the current joint state are present even when the action chunk is padded.
+            prefix_mask = torch.zeros((bs, 2), dtype=torch.bool, device=qpos.device)
+            mask = torch.cat((prefix_mask, is_pad), dim=1)
+            pos = self.pos_table.transpose(0, 1)
+            encoded = self.encoder(tokens, pos=pos, src_key_padding_mask=mask)
+            mu, logvar = self.latent_proj(encoded[0]).chunk(2, dim=-1)
             latent_sample = reparametrize(mu, logvar)
-            latent_input = self.latent_out_proj(latent_sample)
         else:
             mu = logvar = None
-            latent_sample = torch.zeros([bs, self.latent_dim], dtype=torch.float32).to(qpos.device)
-            latent_input = self.latent_out_proj(latent_sample)
+            latent_sample = torch.zeros((bs, self.latent_dim), dtype=torch.float32, device=qpos.device)
+        latent_input = self.latent_out_proj(latent_sample)
 
-        if self.backbones is not None:
-            # Image observation features and position embeddings
-            all_cam_features = []
-            all_cam_pos = []
-            # print("image.shape in detr_vae", image.shape,"camera_names", self.camera_names)
-            for cam_id, cam_name in enumerate(self.camera_names):
-                # print("cam_id", cam_id, "cam_name", cam_name)
-                features, pos = self.backbones[0](cam_image[:, cam_id])  # HARDCODED
-                features = features[0]  # take the last layer feature
-                pos = pos[0]
-                all_cam_features.append(self.vision_input_proj(features).flatten(2)) # [N, D, HW]
-                all_cam_pos.append(pos.flatten(2)) # [N, D, HW]
-            
-            for tac_id, tac_name in enumerate(self.tactile_names):
-                features, pos = self.backbones[1](tac_image[:, tac_id])  # HARDCODED
-                features = features[0]  # take the last layer feature
-                pos = pos[0]
-                all_cam_features.append(self.tactile_input_proj(features).flatten(2)) # [N, D, HW]
-                all_cam_pos.append(pos.flatten(2)) # [N, D, HW]
-            
-            # proprioception features
-            proprio_input = self.input_proj_robot_state(qpos)
-            # fold camera dimension into width dimension
-            src = torch.cat(all_cam_features, axis=2)
-            pos = torch.cat(all_cam_pos, axis=2)
-            hs = self.transformer(src, None, self.query_embed.weight, pos, latent_input, proprio_input,
-                                  self.additional_pos_embed.weight)[0]
-        else:
-            qpos = self.input_proj_robot_state(qpos)
-            env_state = self.input_proj_env_state(env_state)
-            transformer_input = torch.cat([qpos, env_state], axis=1)  # seq length = 2
-            hs = self.transformer(transformer_input, None, self.query_embed.weight, self.pos.weight)[0]
+        src, pos = self._view_features(cam_image[:, :len(self.camera_names)], self.backbones[0],
+                                       self.vision_input_proj)
+        if self.tactile_names:
+            tactile, tactile_pos = self._view_features(tac_image[:, :len(self.tactile_names)], self.backbones[1],
+                                                       self.tactile_input_proj)
+            src = torch.cat((src, tactile), dim=2)
+            pos = torch.cat((pos, tactile_pos), dim=2)
+        proprio_input = self.input_proj_robot_state(qpos)
+        hs = self.transformer(src, self.query_embed.weight, pos, latent_input, proprio_input,
+                              self.additional_pos_embed.weight)[0]
         a_hat = self.action_head(hs)
         is_pad_hat = self.is_pad_head(hs)
         return a_hat, is_pad_hat, [mu, logvar]
 
 
-
-
-
-
 def build_encoder(args):
-    d_model = args.hidden_dim  # 256
-    dropout = args.dropout  # 0.1
-    nhead = args.nheads  # 8
-    dim_feedforward = args.dim_feedforward  # 2048
-    num_encoder_layers = args.enc_layers  # 4 # TODO shared with VAE decoder
-    normalize_before = args.pre_norm  # False
-    activation = "relu"
-
-    encoder_layer = TransformerEncoderLayer(d_model, nhead, dim_feedforward, dropout, activation, normalize_before)
-    encoder_norm = nn.LayerNorm(d_model) if normalize_before else None
-    encoder = TransformerEncoder(encoder_layer, num_encoder_layers, encoder_norm)
-
-    return encoder
+    layer = TransformerEncoderLayer(args.hidden_dim, args.nheads, args.dim_feedforward, args.dropout,
+                                    "relu", args.pre_norm)
+    norm = nn.LayerNorm(args.hidden_dim) if args.pre_norm else None
+    return TransformerEncoder(layer, args.enc_layers, norm)
 
 
-def build(args):
-    state_dim = args.state_dim  # TacArena: read from args
-
-    # From state
-    # backbone = None # from state for now, no need for conv nets
-    # From image
-    backbones = []
-    backbone = build_backbone(args)
-    backbones.append(backbone)
-    backbone = build_tactile_backbone(args)
-    backbones.append(backbone)
-
-    transformer = build_transformer(args)
-
-    encoder = build_encoder(args)
-
+def build(args, *, pretrained_vision=True):
+    backbones = [build_backbone(args, pretrained=pretrained_vision)]
+    if args.tactile_names:
+        backbones.append(build_tactile_backbone(args))
     model = DETRVAE(
         backbones,
-        transformer,
-        encoder,
-        state_dim=state_dim,
-        num_queries=args.chunk_size,  #gyh
+        build_transformer(args),
+        build_encoder(args),
+        state_dim=args.state_dim,
+        num_queries=args.chunk_size,
         camera_names=args.camera_names,
         tactile_names=args.tactile_names,
     )

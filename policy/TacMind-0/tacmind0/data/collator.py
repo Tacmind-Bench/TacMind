@@ -10,15 +10,21 @@ from torch.nn import functional as F
 
 
 class TrainingCollator:
-    """Pad to a fixed length, or the longest sample when max_length is None."""
+    """Pad to a fixed length, or round the batch length up within the cap."""
 
     def __init__(
         self,
         pad_token_id: int,
         max_length: int | None = 1024,
+        pad_to_multiple_of: int | None = None,
     ):
+        if pad_to_multiple_of is not None and (
+            type(pad_to_multiple_of) is not int or pad_to_multiple_of < 1
+        ):
+            raise ValueError("pad_to_multiple_of must be a positive integer")
         self.pad_token_id = pad_token_id
         self.max_length = max_length
+        self.pad_to_multiple_of = pad_to_multiple_of
 
     def __call__(self, instances: Sequence[dict]) -> dict[str, torch.Tensor]:
         padding = {
@@ -28,8 +34,12 @@ class TrainingCollator:
         }
         sequences = {key: [] for key in padding}
         max_len = self.max_length
-        if max_len is None:
-            max_len = max(item["input_ids"].shape[1] for item in instances)
+        multiple = self.pad_to_multiple_of
+        if max_len is None or multiple is not None:
+            batch_len = max(item["input_ids"].shape[1] for item in instances)
+            if multiple is not None:
+                batch_len += (-batch_len) % multiple
+            max_len = batch_len if max_len is None else min(batch_len, max_len)
         for instance in instances:
             seq_len = instance["input_ids"].shape[1]
             if seq_len > max_len:

@@ -1,0 +1,27 @@
+--- a/curobo/_src/collision/attachment_manager.py
++++ b/curobo/_src/collision/attachment_manager.py
+@@ -166,7 +166,7 @@
+                     position=obj_to_link_poses.position[i: i + 1],
+                     quaternion=obj_to_link_poses.quaternion[i: i + 1],
+                 )
+-                transformed = env_pose.transform_points(centers).squeeze(0)
++                transformed = env_pose.transform_points(centers)
+             else:
+                 transformed = centers
+ 
+--- a/curobo/_src/geom/sphere_fit/fit_voxel.py
++++ b/curobo/_src/geom/sphere_fit/fit_voxel.py
+@@ -87,9 +87,10 @@
+     ny = max(int(np.ceil(extents[1] / pitch)), 1)
+     nz = max(int(np.ceil(extents[2] / pitch)), 1)
+ 
+-    xs = np.linspace(lo[0] + pitch / 2, hi[0] - pitch / 2, nx)
+-    ys = np.linspace(lo[1] + pitch / 2, hi[1] - pitch / 2, ny)
+-    zs = np.linspace(lo[2] + pitch / 2, hi[2] - pitch / 2, nz)
++    inset = np.minimum(pitch, extents) / 2
++    xs = np.linspace(lo[0] + inset[0], hi[0] - inset[0], nx)
++    ys = np.linspace(lo[1] + inset[1], hi[1] - inset[1], ny)
++    zs = np.linspace(lo[2] + inset[2], hi[2] - inset[2], nz)
+ 
+     grid = np.stack(np.meshgrid(xs, ys, zs, indexing="ij"), axis=-1)
+     return grid.reshape(-1, 3)

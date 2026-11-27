@@ -64,7 +64,6 @@
         "assets/materials/Red_Glass/Red_Glass.mdl": {
           "source_path": "assets/materials/Base/Glass/Red_Glass.mdl"
         },
-        "assets/materials/Red_Glass/SOURCE.md": {},
         "assets/materials/RustedMetal/RustedMetal.mdl": {
           "source_path": "assets/materials/Base/Metals/RustedMetal.mdl"
         },
@@ -187,7 +186,9 @@
         "assets/objects/banana_4/manifest.json": {},
         "assets/objects/banana_5/SOURCE.json": {},
         "assets/objects/banana_5/manifest.json": {},
-        "assets/objects/blind_preview_low_source_deck/asset.usda": {},
+        "assets/objects/blind_low_source_deck/asset.usda": {
+          "source_path": "assets/objects/blind_preview_low_source_deck/asset.usda"
+        },
         "assets/objects/block_l/main.usda": {},
         "assets/objects/block_t/main.usda": {},
         "assets/objects/block_x/main.usda": {},
@@ -231,15 +232,6 @@
         "assets/objects/cucumber_pickling/manifest.json": {},
         "assets/objects/cup_green/cup_green_visual.usda": {},
         "assets/objects/cup_green/pkg/resource/v_69323/element_path.json": {},
-        "assets/objects/dex_cube/Materials/dex_cube_mod.png": {
-          "source_path": "assets/isaac/5.1/Isaac/Props/Blocks/DexCube/Materials/dex_cube_mod.png"
-        },
-        "assets/objects/dex_cube/Props/instanceable_meshes.usd": {
-          "source_path": "assets/isaac/5.1/Isaac/Props/Blocks/DexCube/Props/instanceable_meshes.usd"
-        },
-        "assets/objects/dex_cube/dex_cube_instanceable.usd": {
-          "source_path": "assets/isaac/5.1/Isaac/Props/Blocks/DexCube/dex_cube_instanceable.usd"
-        },
         "assets/objects/egg_holder/g1_guided.usda": {},
         "assets/objects/eggplant_1/SOURCE.json": {},
         "assets/objects/eggplant_1/manifest.json": {},
@@ -258,7 +250,6 @@
         "assets/objects/extra_door/extra_door.usd": {},
         "assets/objects/extra_drawer/extra_drawer.usd": {},
         "assets/objects/extra_gear_transmission/extra_gear_transmission.usd": {},
-        "assets/objects/extra_gear_transmission/pa12_material_source.pdf": {},
         "assets/objects/extra_gear_transmission/provenance.json": {
           "source_path": "assets/objects/extra_gear_transmission/provenance.json"
         },
@@ -585,26 +576,8 @@
         "assets/scenes/pc_assembly/README.md": {
           "source_path": "assets/objects/pc_assembly/README.md"
         },
-        "assets/scenes/pc_assembly/assembly_layout.json": {
-          "source_path": "assets/objects/pc_assembly/assembly_layout.json"
-        },
-        "assets/scenes/pc_assembly/enhance_materials.py": {
-          "source_path": "assets/objects/pc_assembly/enhance_materials.py"
-        },
-        "assets/scenes/pc_assembly/isaacsim_gallery_layout.json": {
-          "source_path": "assets/objects/pc_assembly/isaacsim_gallery_layout.json"
-        },
-        "assets/scenes/pc_assembly/pc_anatomy_master.glb": {
-          "source_path": "assets/objects/pc_assembly/pc_anatomy_master.glb"
-        },
-        "assets/scenes/pc_assembly/pc_assembly_gallery.usdc": {
-          "source_path": "assets/objects/pc_assembly/pc_assembly_gallery.usdc"
-        },
         "assets/scenes/pc_assembly/ram_interface.json": {
           "source_path": "assets/objects/pc_assembly/ram_interface.json"
-        },
-        "assets/scenes/pc_assembly/studio_environment.png": {
-          "source_path": "assets/objects/pc_assembly/studio_environment.png"
         },
         "assets/sensors/GelSight_Mini/Case.usd": {
           "source_path": "assets/sensors/GelSight_Mini/Case.usd"
@@ -1066,11 +1039,21 @@
         "assets/objects/blind_fuse_target_circumferential_ridges/blind_fuse_target_circumferential_ridges.usd": {},
         "assets/objects/blind_fuse_three_rings/asset.usda": {},
         "assets/objects/blind_fuse_three_rings/blind_fuse_three_rings.usd": {},
-        "assets/objects/blind_preview_compartment_station_raised/asset.usda": {},
-        "assets/objects/blind_preview_compartment_station_raised/blind_preview_compartment_station_raised.usd": {},
-        "assets/objects/blind_preview_low_source_deck/blind_preview_low_source_deck.usd": {},
-        "assets/objects/blind_preview_open_parts_tray/asset.usda": {},
-        "assets/objects/blind_preview_open_parts_tray/blind_preview_open_parts_tray.usd": {},
+        "assets/objects/blind_compartment_station_raised/asset.usda": {
+          "source_path": "assets/objects/blind_preview_compartment_station_raised/asset.usda"
+        },
+        "assets/objects/blind_compartment_station_raised/blind_compartment_station_raised.usd": {
+          "source_path": "assets/objects/blind_preview_compartment_station_raised/blind_preview_compartment_station_raised.usd"
+        },
+        "assets/objects/blind_low_source_deck/blind_low_source_deck.usd": {
+          "source_path": "assets/objects/blind_preview_low_source_deck/blind_preview_low_source_deck.usd"
+        },
+        "assets/objects/blind_open_parts_tray/asset.usda": {
+          "source_path": "assets/objects/blind_preview_open_parts_tray/asset.usda"
+        },
+        "assets/objects/blind_open_parts_tray/blind_open_parts_tray.usd": {
+          "source_path": "assets/objects/blind_preview_open_parts_tray/blind_preview_open_parts_tray.usd"
+        },
         "assets/objects/blind_service_token_notched/asset.usda": {},
         "assets/objects/blind_service_token_notched/blind_service_token_notched.usd": {},
         "assets/objects/blind_service_token_sawtooth/asset.usda": {},
@@ -1079,10 +1062,21 @@
         "assets/objects/blind_service_token_smooth/blind_service_token_smooth.usd": {},
         "assets/objects/blind_service_token_wave/asset.usda": {},
         "assets/objects/blind_service_token_wave/blind_service_token_wave.usd": {},
-        "assets/objects/blind_ver2_ball_bin_station/asset.usda": {},
-        "assets/objects/blind_ver2_ball_bin_station/blind_ver2_ball_bin_station.usd": {},
-        "assets/objects/blind_ver2_tray_station/asset.usda": {},
-        "assets/objects/blind_ver2_tray_station/blind_ver2_tray_station.usd": {},
+        "assets/objects/blind_ball_bin_station/asset.usda": {
+          "source_path": "assets/objects/blind_ver2_ball_bin_station/asset.usda"
+        },
+        "assets/objects/blind_ball_bin_station/blind_ball_bin_station.usd": {
+          "source_path": "assets/objects/blind_ver2_ball_bin_station/blind_ver2_ball_bin_station.usd"
+        },
+        "assets/objects/blind_tray_station/asset.usda": {
+          "source_path": "assets/objects/blind_ver2_tray_station/asset.usda"
+        },
+        "assets/objects/blind_tray_station/blind_tray_station.usd": {
+          "source_path": "assets/objects/blind_ver2_tray_station/blind_ver2_tray_station.usd"
+        },
+        "assets/objects/blind_wide_ball_bin_station/asset.usda": {
+          "source_path": "assets/objects/blind_ver2_wide_ball_bin_station/asset.usda"
+        },
         "assets/objects/box1/Payload/Contents.usda": {},
         "assets/objects/box1/Payload/Geometry.usda": {},
         "assets/objects/box1/Payload/GeometryLibrary.usdc": {},
@@ -3608,19 +3602,17 @@
   },
   "providers": {
     "huggingface": {
-      "repo_type": "dataset",
       "repo_id": "JiaxinShi/TacMind-Bench",
-      "revision": "38e724bb9b09551316a5fd8b26684585c5f81dc2",
+      "revision": "ff6a6b86c35d3bbd86587d6772793c56ab2bbfab",
       "archive": {
-        "path": "assets/tacmind-assets.tar.gz"
+        "path": "assets/tacmind-assets-2026-11-27.tar.gz"
       }
     },
     "modelscope": {
-      "repo_type": "dataset",
       "repo_id": "shijiaxin/TacMind-Bench",
-      "revision": "55625d43c65f248a94df82ae566bc8b25f6e0880",
+      "revision": "de16a069826c9087682d8b00f8c00db366819e67",
       "archive": {
-        "path": "assets/tacmind-assets.tar.gz"
+        "path": "assets/tacmind-assets-2026-11-27.tar.gz"
       }
     }
   }

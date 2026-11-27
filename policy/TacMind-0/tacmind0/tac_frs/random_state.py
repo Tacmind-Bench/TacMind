@@ -1,7 +1,6 @@
-"""Portable random-state snapshots for checkpointing and isolated validation."""
+"""Portable random-state snapshots for checkpointing."""
 
 import random
-from contextlib import contextmanager
 
 import numpy as np
 import torch
@@ -31,12 +30,3 @@ def restore_rng(state, device):
         )
     if state.get("cuda_rng") is not None:
         torch.cuda.set_rng_state(state["cuda_rng"], device)
-
-
-@contextmanager
-def preserve_rng(device):
-    state = capture_rng(device)
-    try:
-        yield
-    finally:
-        restore_rng(state, device)

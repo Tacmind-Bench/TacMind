@@ -8,8 +8,7 @@ import torch
 import torchvision.transforms.functional as F
 
 from ..gelsight_simulator import GelSightSimulator
-from .sim import Taxim
-from .sim.taxim_torch import TaximRGBRenderer
+from .sim.taxim_torch import TaximRGBRenderer, TaximTorch
 
 if TYPE_CHECKING:
     from .taxim_sim_cfg import TaximSimulatorCfg
@@ -21,6 +20,8 @@ class TaximSimulator(GelSightSimulator):
     cfg: TaximSimulatorCfg
 
     def _initialize_impl(self):
+        if self.cfg.backend not in ("auto", "torch"):
+            raise ValueError(f"TaximSimulator requires the torch backend, got {self.cfg.backend!r}")
         calib_folder = Path(self.cfg.calib_folder_path)
 
         if self.cfg.device is None:
@@ -31,17 +32,7 @@ class TaximSimulator(GelSightSimulator):
         # Indentation depth in mm; used to shift the Taxim height map.
         self._indentation_depth = torch.zeros(self.sensor._num_envs, device=self.sensor._device)
 
-        # This simulator uses torch tensors and torchvision operations downstream.
-        self._taxim: Taxim = Taxim(
-            calib_folder=calib_folder,
-            device=self._device,
-            backend=self.cfg.backend,
-        )
-        if self._taxim.backend_name != "torch":
-            raise ValueError(
-                f"TaximSimulator only supports the torch backend, but got backend='{self._taxim.backend_name}'. "
-                "Set TaximSimulatorCfg.backend='torch' (or 'auto' with torch installed)."
-            )
+        self._taxim = TaximTorch(calib_folder=calib_folder, device=self._device)
         self._rgb_renderer = TaximRGBRenderer(self._taxim, with_shadow=self.cfg.with_shadow)
         # Resize the unloaded CHW background, then convert it to Isaac's HWC layout.
         self.background_img = self._taxim.background_img

@@ -1,6 +1,6 @@
 # DM05 SFT 与验证指南
 
-本文档说明如何在 OpenDM 中跑通完整的 DM05 SFT 流程。建议先使用内置 `assets/demo` 数据和 `playground/dm05_sft_demo.py` 验证训练、保存、推理链路，再替换成自己的机器人数据。
+本文档说明如何在 OpenDM 中跑通完整的 DM05 SFT 流程。可以先下载上游示例数据，用 `playground/dm05_sft_demo.py` 验证训练、保存和推理链路，再替换成自己的机器人数据。
 
 ## 1. 准备基础模型
 
@@ -22,12 +22,18 @@ OpenDM 提供了 `playground/dm05_sft_demo.py` 作为可直接运行的 SFT 入�
 - `num_train_steps`：`50000`
 - `chunk_size`：继承 DM05 默认值 `50`
 
-内置 demo 数据集已在 `opendm/dataset/demo.py` 中注册，结构如下：
+如需运行示例，在 OpenDM 目录下载固定上游版本中的 JSONL 和图像。
+
+```bash
+curl -fL https://codeload.github.com/dexmal/opendm/tar.gz/fe1ed79a22d81cc1bfbeb2b4418bbb79fc75fc50 | \
+  tar -xz --strip-components=1 --wildcards '*/assets/demo/episode0.jsonl' '*/assets/demo/images/*'
+```
+
+`opendm/dataset/demo.py` 中注册的 `demo` 数据集使用以下布局。
 
 ```text
 assets/demo/
 ├── episode0.jsonl
-├── index_cache.json
 └── images/episode0/...
 ```
 

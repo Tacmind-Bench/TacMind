@@ -33,12 +33,11 @@ def build_world_model(resources: Path = RESOURCE) -> DualEncoderJEPA:
         components[name] = MLP(**spec, norm_fn=nn.BatchNorm1d)
     backbone = json.loads((resources / "backbone_config.json").read_text())
     vision = json.loads((resources / "vision_backbone_config.json").read_text())
-    config.update(
-        allow_hf_download=False,
-        dinov3_path=None,
-        tactile_stream_compile=False,
-        vision_compile=False,
-    )
+    # Pretraining records how it sourced and ran DINOv3. The native model rebuilds
+    # the encoder from the saved architecture and restores its checkpoint weights.
+    for key in ("allow_hf_download", "dinov3_path", "vision_compile", "vision_compile_mode"):
+        config.pop(key, None)
+    config["tactile_stream_compile"] = False
     model = DualEncoderJEPA(
         encoder=DinoV2RegisterBackbone(backbone),
         predictor=AutoregressivePredictor(**predictor),

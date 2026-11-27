@@ -3,17 +3,6 @@
     customLayerData = {
         string creator = "MuJoCo USD Converter v0.2.0"
     }
-    doc = """Generated from Composed Stage of root layer /tmp/tmpuhhn8u3u/wx250s.usdc
-
-
-Generated from Composed Stage of root layer /tmp/mjcf_import_wx250s_k35si6ao/usdex_wx250s/wx250s.usdc
-
-
-Generated from Composed Stage of root layer /tmp/mjcf_import_wx250s_k35si6ao/temp_wx250s/wx250s.usd
-
-
-Generated from Composed Stage of root layer /home/yilang/research/CoSiGen/robobench/robots/assets/wx250s/wx250s/payloads/base.usd
-"""
     kilogramsPerUnit = 1
     metersPerUnit = 1
     upAxis = "Z"

@@ -1,27 +1,20 @@
 from typing import Any, Literal
 
+import albumentations as A
 import cv2
 import numpy as np
 from albumentations.augmentations.geometric import functional as fgeometric
-try:
-    from albumentations.core.type_definitions import Targets
-except ImportError:
-    from albumentations.core.types import Targets
 from albumentations.core.transforms_interface import (
     BaseTransformInitSchema,
     BasicTransform,
 )
-import albumentations as A
 
 
-class PadToSquare(A.DualTransform):
+class PadToSquare(A.ImageOnlyTransform):
     """Pad the input image to make it square."""
-
-    _targets = (Targets.IMAGE, Targets.MASK, Targets.BBOXES)
 
     class InitSchema(BaseTransformInitSchema):
         fill: tuple[float, ...] | float
-        fill_mask: tuple[float, ...] | float
         border_mode: Literal[
             cv2.BORDER_CONSTANT,
             cv2.BORDER_REPLICATE,
@@ -33,7 +26,6 @@ class PadToSquare(A.DualTransform):
     def __init__(
         self,
         fill: tuple[float, ...] | float = 0,
-        fill_mask: tuple[float, ...] | float = 0,
         border_mode: Literal[
             cv2.BORDER_CONSTANT,
             cv2.BORDER_REPLICATE,
@@ -45,7 +37,6 @@ class PadToSquare(A.DualTransform):
     ) -> None:
         super().__init__(p=p)
         self.fill = fill
-        self.fill_mask = fill_mask
         self.border_mode = border_mode
 
     def apply(self, img: np.ndarray, **params: Any) -> np.ndarray:
@@ -71,9 +62,7 @@ class TransformPipeline:
 
     def __init__(self, p: float = 0.5) -> None:
         self.p = p
-        self.steps = self.build_steps()
-        self.transforms = self.steps
-        self.compose = A.Compose(self.steps)
+        self.compose = A.Compose(self.build_steps())
 
     def build_steps(self) -> list[BasicTransform]:
         raise NotImplementedError
@@ -87,7 +76,7 @@ class TrainingTransformPipeline(TransformPipeline):
 
     def build_steps(self) -> list[BasicTransform]:
         return [
-            PadToSquare(border_mode=cv2.BORDER_CONSTANT, fill=0, fill_mask=0, p=1.0),
+            PadToSquare(),
             A.Resize(448, 448, p=1.0),
             A.RandomResizedCrop(
                 size=(448, 448), scale=(0.95, 0.95), ratio=(1.0, 1.0), p=self.p
@@ -104,6 +93,6 @@ class NoAugmentationPipeline(TransformPipeline):
 
     def build_steps(self) -> list[BasicTransform]:
         return [
-            PadToSquare(border_mode=cv2.BORDER_CONSTANT, fill=0, fill_mask=0, p=1.0),
+            PadToSquare(),
             A.Resize(448, 448, p=1.0),
         ]

@@ -308,7 +308,7 @@ With torch.compile, inference speed is comparable between JAX and PyTorch.
 
 ## Troubleshooting
 
-We will collect common issues and their solutions here. If you encounter an issue, please check here first. If you can't find a solution, please file an issue on the repo (see [here](CONTRIBUTING.md) for guidelines).
+We will collect common issues and their solutions here. If you encounter an issue, please check here first. For upstream issues, see the [OpenPI contribution guidelines](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/CONTRIBUTING.md).
 
 | Issue                                     | Resolution                                                                                                                                                                                   |
 | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

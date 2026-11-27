@@ -11,14 +11,17 @@ from numbers import Real
 
 import numpy as np
 
+from benchmark.tasks.success import GoalNotReached
+
 
 def _state(env):
     timeout = env.task["episode_config"]["timeout_s"]
     if env.extra_step_counter*env.step_dt >= timeout:
-        raise RuntimeError("Contact expert exceeded the task timeout")
-    invalid = getattr(env.progress, "invalid_reason", None)
+        raise GoalNotReached("Contact expert exceeded the task timeout")
+    invalid = env.progress.invalid_reason
     if invalid:
-        first = getattr(env.progress, "first_unsafe_contact", None)
+        first = (env.progress.first_unsafe_contact
+                 if env.task["episode_config"]["task_type"] in {"wipe_bottle", "wipe_whiteboard"} else None)
         if first:
             violations = ", ".join(f"{key}={entry['value']:.9g} (limit {entry['limit']:.9g})"
                                    for key, entry in first["violations"].items())
@@ -36,25 +39,26 @@ def _state(env):
     return state
 
 
-def _move(env, motion, position, yaw, *, duration, quaternion, converge=False, grasp=False,
+def _move(env, motion, position, yaw, *, duration=None, quaternion, converge=False, grasp=False,
           planned=False, payload=False, rotation_tolerance=.05, sliding=False, repeat_factor=1):
-    def check(sample):
-        _sliding_load(sample) if sliding else _grasp_load(env, sample)
-    state = _state(env)
-    if grasp:
-        check(state)
-    original_step = motion.step
-    def checked_step():
-        _state(env)
-        result = original_step()
+    def checked_state():
         sample = _state(env)
         if grasp:
-            check(sample)
+            _sliding_load(sample) if sliding else _grasp_load(env, sample)
+        return sample
+
+    state = checked_state()
+    original_step = motion.step
+
+    def checked_step():
+        nonlocal state
+        result = original_step()
+        state = checked_state()
         return result
+
     motion.step = checked_step
     try:
-        options = {"duration": duration, "quaternion": quaternion, "converge": converge,
-                   "rotation_tolerance": rotation_tolerance}
+        options = {"quaternion": quaternion, "rotation_tolerance": rotation_tolerance}
         if planned:
             motion.move_planned(np.asarray(position), yaw, payload=payload, repeat_factor=repeat_factor, **options)
         else:
@@ -63,13 +67,10 @@ def _move(env, motion, position, yaw, *, duration, quaternion, converge=False, g
                     or env.task["episode_config"]["task_type"] == "push" and env.expert_phase >= 2
                     or env.task["episode_config"]["task_type"] in {"roll", "hang", "slip", "stand", "press_slide"} and env.expert_phase >= 1):
                 options["center_joints"] = False
-            motion.move(np.asarray(position), yaw,
+            motion.move(np.asarray(position), yaw, duration=duration, converge=converge,
                         interpolate=10 <= env.task["task_id"] <= 16, **options)
     finally:
         motion.step = original_step
-    state = _state(env)
-    if grasp:
-        check(state)
     return state
 
 
@@ -84,18 +85,16 @@ def _hold(env, motion, seconds, *, grasp=False):
         state = _step(env, motion)
         if grasp:
             _grasp_load(env, state)
-    return state
 
 
 def _housing_load(state):
-    housing = state.get("housing_total_force_n", state.get("housing_force_n", 0.))
-    gel = state.get("gel_total_force_n", state.get("gel_force_n", 0.))
+    housing = state["housing_total_force_n"]
+    gel = state["gel_total_force_n"]
     if housing > .05 and housing/max(gel+housing, 1e-12) > .1:
         print(f"HOUSING gel={gel:.4f} housing={housing:.4f} "
-              f"l/r={state.get('left_gel_force_n', 0.):.4f}/{state.get('right_gel_force_n', 0.):.4f} "
-              f"cmd={state.get('gripper_command', float('nan')):.4f} "
-              f"obj={np.round(state.get('object_position_w_m', [0, 0, 0]), 5).tolist()}", flush=True)
-        raise RuntimeError("Contact expert cannot use the sensor housing as a grasp or pushing surface: "
+              f"l/r={state['left_gel_force_n']:.4f}/{state['right_gel_force_n']:.4f} "
+              f"obj={np.round(state['object_position_w_m'], 5).tolist()}", flush=True)
+        raise GoalNotReached("Contact expert cannot use the sensor housing as a grasp or pushing surface: "
                            f"housing={housing:.6g} N > 0.05 N, "
                            f"share={housing/max(gel+housing, 1e-12):.2%} > 10%, gel={gel:.6g} N")
 
@@ -110,10 +109,10 @@ def _grasp_load(env, state):
     threshold = env.task["success_config"]["contact_threshold_n"]
     if min(state["left_gel_force_n"], state["right_gel_force_n"]) < threshold:
         print(f"GRASP LOST l/r={state['left_gel_force_n']:.4f}/{state['right_gel_force_n']:.4f} "
-              f"housing={state.get('housing_total_force_n', 0.):.4f} "
+              f"housing={state['housing_total_force_n']:.4f} "
               f"obj={np.round(state['object_position_w_m'], 5).tolist()} "
-              f"cmd={state.get('gripper_command', float('nan')):.4f}", flush=True)
-        raise RuntimeError("Contact expert lost its two-gel physical grasp")
+              f"cmd={float(env.action[0, -1]):.4f}", flush=True)
+        raise GoalNotReached("Contact expert lost its two-gel physical grasp")
     _housing_load(state)
 
 
@@ -125,7 +124,7 @@ def _sliding_load(state):
     # the episode if the physical two-pad gap exceeds 10 ms, so only a total
     # contact loss is rejected here.
     if not (state["left_gel_contact_present"] or state["right_gel_contact_present"]):
-        raise RuntimeError("Contact expert lost both gel contacts during sliding")
+        raise GoalNotReached("Contact expert lost both gel contacts during sliding")
     _housing_load(state)
 
 
@@ -133,8 +132,6 @@ def _balance_grasp(env, motion, *, limit=.001, step=.0001, relative=.1):
     """Center a pinch from measured pad loads, keeping jaw closure unchanged."""
     from scipy.spatial.transform import Rotation
 
-    if not 0 < step <= limit:
-        raise ValueError("Centering step must lie inside its bounded stroke")
     origin = axis = quaternion = None
     offset, step_size, previous_error = 0., step, 0.
     rounds = 2*math.ceil(limit/step)
@@ -150,7 +147,7 @@ def _balance_grasp(env, motion, *, limit=.001, step=.0001, relative=.1):
         if origin is None:
             robot = env.scene["robot"]
             quaternion = robot.data.body_quat_w[0, robot.body_names.index("panda_hand")].cpu().tolist()
-            frame = Rotation.from_quat([*quaternion[1:], quaternion[0]])
+            frame = Rotation.from_quat(quaternion, scalar_first=True)
             axis = frame.apply([0., 1., 0.])
             yaw = frame.as_euler("xyz")[2]
             origin = env.scene["ee_frame"].data.target_pos_w[0, 0].cpu().numpy().copy()
@@ -165,7 +162,7 @@ def _balance_grasp(env, motion, *, limit=.001, step=.0001, relative=.1):
         # hand-translation gate is not in force.
         offset = float(np.clip(offset+math.copysign(step_size, error), -limit, limit))
         _move(env, motion, origin+axis*offset, yaw, duration=.15, quaternion=quaternion)
-    raise RuntimeError("Contact expert could not balance the gel preload inside the bounded centering stroke")
+    raise GoalNotReached("Contact expert could not balance the gel preload inside the bounded centering stroke")
 
 
 def _pinch_rod(env, motion):
@@ -176,7 +173,7 @@ def _pinch_rod(env, motion):
         state = _state(env)
         _housing_load(state)
         if state["robot_force_n"] > state["gel_total_force_n"]+state["housing_total_force_n"]+.05:
-            raise RuntimeError("Rod touched another robot body during preload")
+            raise GoalNotReached("Rod touched another robot body during preload")
         left, right = state["left_gel_force_n"], state["right_gel_force_n"]
         quiet = quiet+1 if min(left, right) >= target else 0
         if quiet >= 6:
@@ -191,7 +188,7 @@ def _pinch_rod(env, motion):
             command = max(-1., command-(.025 if max(left, right) < .02 else .002))
             env.action[:, -1] = command
         _step(env, motion)
-    raise RuntimeError("Rod did not reach its friction-derived carrying preload")
+    raise GoalNotReached("Rod did not reach its friction-derived carrying preload")
 
 
 def _prepare_slip_lift(env, motion, yaw, quaternion):
@@ -210,16 +207,16 @@ def _prepare_slip_lift(env, motion, yaw, quaternion):
         if state["rod_axis_tilt_rad"] <= .005:
             break
         q = state["object_quaternion_wxyz"]
-        axis = Rotation.from_quat([*q[1:], q[0]]).apply([0., 0., 1.])
+        axis = Rotation.from_quat(q, scalar_first=True).apply([0., 0., 1.])
         up = np.array([0., 0., 1. if axis[2] >= 0 else -1.])
         vector = np.cross(axis, up)
         angle = math.atan2(float(np.linalg.norm(vector)), float(np.dot(axis, up)))
         if angle > .1:
-            raise RuntimeError("Departure rod axis exceeded the bounded wrist correction")
+            raise GoalNotReached("Departure rod axis exceeded the bounded wrist correction")
         frame = env.scene["ee_frame"].data
         q = frame.target_quat_w[0, 0].cpu().tolist()
-        rotation = Rotation.from_rotvec(vector/np.linalg.norm(vector)*angle)*Rotation.from_quat([*q[1:], q[0]])
-        quaternion = rotation.as_quat()[[3, 0, 1, 2]].tolist()
+        rotation = Rotation.from_rotvec(vector/np.linalg.norm(vector)*angle)*Rotation.from_quat(q, scalar_first=True)
+        quaternion = rotation.as_quat(scalar_first=True).tolist()
         point = frame.target_pos_w[0, 0].cpu().numpy().copy()
         _move(env, motion, point, yaw, duration=1., quaternion=quaternion,
               converge=True, grasp=True, rotation_tolerance=.003)
@@ -227,7 +224,7 @@ def _prepare_slip_lift(env, motion, yaw, quaternion):
         if _state(env)["slip_armed"]:
             raise RuntimeError("Slip reference armed during the departure correction")
     if _state(env)["rod_axis_tilt_rad"] > .01:
-        raise RuntimeError("Departure correction did not align the measured rod")
+        raise GoalNotReached("Departure correction did not align the measured rod")
     return env.scene["ee_frame"].data.target_quat_w[0, 0].cpu().tolist()
 
 
@@ -296,14 +293,14 @@ def _pinch(env, motion, *, minimum_preload=0., fine_step=.004):
                 _hold(env, motion, .25, grasp=True)
             return
         _step(env, motion)
-    raise RuntimeError(f"Contact expert could not establish a two-gel preload of "
+    raise GoalNotReached(f"Contact expert could not establish a two-gel preload of "
                        f"{target:.3f} N per pad (best measured {best:.3f} N)")
 
 
 def _lift_check(env, before, state):
     _grasp_load(env, state)
     if state["object_position_w_m"][2]-before[2] < .03:
-        raise RuntimeError("Contact expert failed to lift the object through its gel grasp")
+        raise GoalNotReached("Contact expert failed to lift the object through its gel grasp")
 
 
 def _settle_success(env, motion, *, grasp=False, timeout=1.5, confirm_steps=1):
@@ -313,16 +310,14 @@ def _settle_success(env, motion, *, grasp=False, timeout=1.5, confirm_steps=1):
         state = _step(env, motion)
         if grasp:
             _grasp_load(env, state)
-        quiet = quiet+1 if env.progress.result.get("success", False) else 0
+        quiet = quiet+1 if env.progress.result["success"] else 0
         if quiet >= confirm_steps:
             return
-    raise RuntimeError(f"Contact expert did not complete the physical success contract: {env.progress.result}")
+    raise GoalNotReached(f"Contact expert did not complete the physical success contract: {env.progress.result}")
 
 
-def _surface_pose(path, quaternions, fraction):
+def _surface_pose(path, rotation_path, fraction):
     """Interpolate a surface-path pose using measured object progress."""
-    from scipy.spatial.transform import Rotation, Slerp
-
     coordinate = 1+np.clip(fraction, 0., 1.)*(len(path)-2)
     lower = min(int(math.floor(coordinate)), len(path)-1)
     upper = min(lower+1, len(path)-1)
@@ -330,25 +325,27 @@ def _surface_pose(path, quaternions, fraction):
     position = (1.-amount)*np.asarray(path[lower][0])+amount*np.asarray(path[upper][0])
     yaw_delta = (path[upper][1]-path[lower][1]+math.pi)%(2.*math.pi)-math.pi
     yaw = path[lower][1]+amount*yaw_delta
-    rotations = Rotation.from_quat(np.asarray([quaternions[lower], quaternions[upper]])[:, [1, 2, 3, 0]])
-    quaternion = Slerp([0., 1.], rotations)([amount]).as_quat()[0][[3, 0, 1, 2]]
+    quaternion = rotation_path(coordinate).as_quat(scalar_first=True)
     return position, yaw, quaternion.tolist()
 
 
-def _roll_two_pad(env, motion, path, quaternions, layout):
+def _roll_two_pad(env, motion):
     """Translate a measured pinch while the can rolls on the unchanged table."""
+    from benchmark.tasks.extra.interaction import path_quaternions, roll_grasp_yaw
+
+    layout = env.contact_runtime.layout
     inward = layout.apply([1., 0., 0.])
-    quaternion, yaw = quaternions[1], path[1][1]
     center = np.asarray(_state(env)["object_position_w_m"])
+    yaw = roll_grasp_yaw(layout.as_euler("xyz")[2])
+    quaternion, = path_quaternions(env, [(center, yaw)])
     env.action[:, -1] = 1.
     env.expert_phase = 0
-    _move(env, motion, center+[0., 0., .08], yaw, duration=2.,
-          quaternion=quaternion, converge=True, planned=True)
+    _move(env, motion, center+[0., 0., .08], yaw, quaternion=quaternion, planned=True)
     _move(env, motion, center, yaw, duration=2., quaternion=quaternion, converge=True)
     env.expert_phase = 1
     # Center only across the open jaws, preserving the approach height.
     from scipy.spatial.transform import Rotation
-    axis = Rotation.from_quat([*quaternion[1:], quaternion[0]]).apply([0., 1., 0.])
+    axis = Rotation.from_quat(quaternion, scalar_first=True).apply([0., 1., 0.])
     for _ in range(math.ceil(1./env.step_dt)):
         body = np.asarray(_state(env)["object_position_w_m"])
         point = env.scene["ee_frame"].data.target_pos_w[0, 0].cpu().numpy().copy()
@@ -358,7 +355,7 @@ def _roll_two_pad(env, motion, path, quaternions, layout):
         _move(env, motion, point+axis*error, yaw, duration=env.step_dt, quaternion=quaternion,
               rotation_tolerance=None)
     else:
-        raise RuntimeError("Rolling pinch did not center before closing")
+        raise GoalNotReached("Rolling pinch did not center before closing")
     for _ in range(math.ceil(12./env.step_dt)):
         state = _state(env)
         _housing_load(state)
@@ -380,7 +377,7 @@ def _roll_two_pad(env, motion, path, quaternions, layout):
         else:
             _step(env, motion)
     else:
-        raise RuntimeError("Rolling pinch did not reach a balanced supported preload")
+        raise GoalNotReached("Rolling pinch did not reach a balanced supported preload")
     print("ROLLING PINCH", _state(env), flush=True)
     state = _state(env)
     point = env.scene["ee_frame"].data.target_pos_w[0, 0].cpu().numpy().copy()
@@ -406,17 +403,21 @@ def _roll_two_pad(env, motion, path, quaternions, layout):
         _move(env, motion, target, yaw, duration=env.step_dt, quaternion=quaternion,
               rotation_tolerance=None)
     else:
-        raise RuntimeError("Rolling pinch did not complete the half-turn")
+        raise GoalNotReached("Rolling pinch did not complete the half-turn")
     _settle_success(env, motion, timeout=5., confirm_steps=3)
 
 
 def _surface(env, motion, path, quaternions, layout):
     """Push along the shared curve using measured surface progress."""
+    from scipy.spatial.transform import Rotation, Slerp
+
     goal = env.task["goals"][0]
+    forward = layout.apply([1., 0., 0.])
+
     def normal(yaw):
         angle = yaw-math.pi/2
         value = np.array([math.cos(angle), math.sin(angle), 0.])
-        if np.dot(value, layout.apply([1., 0., 0.])) < 0:
+        if np.dot(value, forward) < 0:
             value = -value
         return value
     inward = normal(path[1][1])
@@ -424,30 +425,31 @@ def _surface(env, motion, path, quaternions, layout):
     env.expert_phase = 0
     setback = .006
     hover = path[0][0]-setback*inward
-    _move(env, motion, hover, path[0][1], duration=2., quaternion=quaternions[0], converge=True, planned=True)
+    _move(env, motion, hover, path[0][1], quaternion=quaternions[0], planned=True)
     approach = path[1][0]-setback*inward
     # Finish the approach clear of the surface so preload controls first touch.
-    _move(env, motion, approach, path[1][1], duration=2., quaternion=quaternions[1], converge=True)
+    state = _move(env, motion, approach, path[1][1], duration=2., quaternion=quaternions[1], converge=True)
     env.expert_phase = 1
     # Keep preload and tracking offsets relative to the same surface point.
     offset = -setback
     motion.normal_correction_m = 0.
-    touch_origin = np.array(_state(env)["object_position_w_m"])
+    touch_origin = np.array(state["object_position_w_m"])
     # Sliding drag is below breakaway load: hand off to the curved path once
     # contact is sustained, even if the initial force command is not reached.
     touch_target = env.task["success_config"]["contact_threshold_n"]
     follow = .004
-    duration = env.step_dt
+    dt = env.step_dt
     # Establish contact with the same control-rate force feedback used for
     # tracking; a coarse first touch can spike over the contact gate and then
     # unload before the next command while the free object starts moving.
     motion.surface_normal = inward
+    # Keep enough force to restart after static friction arrests the block,
+    # while bounding compression below the housing contact load.
     motion.contact_force_target_n = .08
     motion.contact_force_limit_n = .09
     motion.normal_correction_limit_m = .005
     confirm = 0
-    for _ in range(int(math.ceil(12./duration))):
-        state = _state(env)
+    for _ in range(math.ceil(12./dt)):
         _housing_load(state)
         # Require two control samples while native history checks every substep.
         confirm = confirm+1 if state["gel_force_n"] >= touch_target else 0
@@ -457,26 +459,17 @@ def _surface(env, motion, path, quaternions, layout):
         offset += .00025
         drift = np.asarray(state["object_position_w_m"])-touch_origin
         drift -= inward*np.dot(drift,inward)
-        _move(env, motion, path[1][0]+offset*inward+np.clip(drift,-follow,follow),
-              path[1][1], duration=duration, quaternion=quaternions[1])
+        state = _move(env, motion, path[1][0]+offset*inward+np.clip(drift,-follow,follow),
+                      path[1][1], duration=dt, quaternion=quaternions[1])
     else:
-        raise RuntimeError("Contact expert could not touch the object with a gel surface")
-    origin = np.array(_state(env)["object_position_w_m"])
-    if getattr(env, "contact_runtime", None) is not None:
-        origin = np.asarray(env.contact_runtime.position)
-    # Keep enough force available to restart after static friction arrests
-    # the block, while bounding compression below the housing contact load.
-    target_force = .08
-    upper_force = .09
-    motion.contact_force_target_n = target_force
-    motion.contact_force_limit_n = upper_force
+        raise GoalNotReached("Contact expert could not touch the object with a gel surface")
+    origin = np.asarray(env.contact_runtime.position)
     env.expert_phase = 2
     stalled, index = 0, 2
-    tracking_dt = env.step_dt
-    previous_position = np.asarray(_state(env)["object_position_w_m"]).copy()
+    previous_position = np.asarray(state["object_position_w_m"])
     try:
+        rotation_path = Slerp(np.arange(len(path)), Rotation.from_quat(quaternions, scalar_first=True))
         while index < len(path):
-            state = _state(env)
             _housing_load(state)
             progress = state["path_u"]
             # Leave half the completion margin for the loaded target to settle.
@@ -492,22 +485,23 @@ def _surface(env, motion, path, quaternions, layout):
             # Keep a near-threshold contact from unloading during the next
             # wrist command. The native continuity gate remains active.
             if (progress >= .5 and state["gel_force_n"] <
-                    1.05*env.task["success_config"]["contact_threshold_n"]):
+                    1.05*touch_target):
                 motion.normal_correction_limit_m = .006
                 motion.normal_correction_m = min(.006, motion.normal_correction_m+.0005)
             arc_per_fraction = math.hypot(goal["length_m"],
                 2.*math.pi*goal["amplitude_m"]*math.cos(2.*math.pi*progress))
-            lead = min(lead, .005*tracking_dt/arc_per_fraction)
+            lead = min(lead, .005*dt/arc_per_fraction)
             fraction = min(waypoint_fraction, progress+lead)
-            surface_point, surface_yaw, surface_quaternion = _surface_pose(path, quaternions, fraction)
+            surface_point, surface_yaw, surface_quaternion = _surface_pose(path, rotation_path, fraction)
             expected = np.array([goal["length_m"]*fraction,
                                  goal["amplitude_m"]*math.sin(2*math.pi*fraction), 0.])
             tangent = layout.apply([goal["length_m"],
                                     2.*math.pi*goal["amplitude_m"]*math.cos(2.*math.pi*fraction), 0.])
             tangent /= np.linalg.norm(tangent)
             inward = normal(surface_yaw)
-            motion.surface_normal = inward
-            error = origin+layout.apply(expected)-np.asarray(state["object_position_w_m"])
+            center = origin+layout.apply(expected)
+            position = np.asarray(state["object_position_w_m"])
+            error = center-position
             error[2] = 0.
             error = np.clip(error, -follow, follow)
             # Follow measured progress and correct only across the surface
@@ -516,8 +510,6 @@ def _surface(env, motion, path, quaternions, layout):
             cross_track = np.cross([0., 0., 1.], tangent)
             cross_track /= np.linalg.norm(cross_track)
             error = cross_track*float(np.dot(error, cross_track))
-            from scipy.spatial.transform import Rotation
-
             # Follow the displaced round surface and steer its normal
             # toward the curve. Moving the pad toward the curve without
             # turning it puts contact on the opposite side of the circle
@@ -527,8 +519,8 @@ def _surface(env, motion, path, quaternions, layout):
             # pad friction cannot reverse the force correcting the error.
             steering_length = .75*goal["cross_track_m"]/.35
             # Compensate the measured object's travel during wrist tracking.
-            position = np.asarray(state["object_position_w_m"])
-            speed = max(0., float(np.dot(position-previous_position, tangent))/tracking_dt)
+            travel = position-previous_position
+            speed = max(0., float(np.dot(travel, tangent))/dt)
             ahead = min(1., fraction+.2*speed/arc_per_fraction)
             future = layout.apply([goal["length_m"],
                 2.*math.pi*goal["amplitude_m"]*math.cos(2.*math.pi*ahead), 0.])
@@ -537,36 +529,28 @@ def _surface(env, motion, path, quaternions, layout):
             heading /= np.linalg.norm(heading)
             angle = math.atan2(np.cross(inward, heading)[2], np.dot(inward, heading))
             turn = Rotation.from_euler("z", angle)
-            center = origin+layout.apply(expected)
             surface_point = center+turn.apply(surface_point-center)-error
             surface_yaw += angle
-            q = surface_quaternion
-            surface_quaternion = (turn*Rotation.from_quat([*q[1:], q[0]])).as_quat()[[3, 0, 1, 2]].tolist()
-            inward = heading
-            motion.surface_normal = inward
-            cap = .006
-            offset_step = .00025*tracking_dt
-            offset = max(-setback, min(cap, offset+(offset_step if state["gel_force_n"] < target_force else
-                                                  -offset_step if state["gel_force_n"] > upper_force else 0.)))
-            target = surface_point+inward*offset
-            position = np.asarray(state["object_position_w_m"])
+            orientation = turn*Rotation.from_quat(surface_quaternion, scalar_first=True)
+            motion.surface_normal = heading
+            # Retain the preload offset; ContactMotion owns force correction.
+            target = surface_point+heading*offset
             # Follow the preceding control interval's forward travel so
             # the freely sliding block cannot outrun its loaded pad
             # between the 20 Hz commands. Keep force and stroke limits.
-            target += inward*np.clip(np.dot(position-previous_position, inward), 0., .001)
+            target += heading*np.clip(np.dot(travel, heading), 0., .001)
             previous_position = position.copy()
             # Refresh steering at control rate, with only 5 mm/s of nominal
             # advance. Waiting for each moving target to converge leaves the
             # previous contact normal loaded while the free block drifts.
-            _move(env, motion, target, surface_yaw, duration=tracking_dt,
-                  quaternion=surface_quaternion, rotation_tolerance=None)
-            measured = _state(env)
-            next_progress = measured["path_u"]
-            stalled = stalled+tracking_dt if next_progress <= progress+1e-4 else 0.
+            state = _move(env, motion, target, surface_yaw, duration=dt,
+                          quaternion=orientation.as_quat(scalar_first=True).tolist(), rotation_tolerance=None)
+            next_progress = state["path_u"]
+            stalled = stalled+dt if next_progress <= progress+1e-4 else 0.
             if stalled+1e-12 >= 4.:
-                raise RuntimeError("Contact expert produced no measured object progress despite robot motion")
+                raise GoalNotReached("Contact expert produced no measured object progress despite robot motion")
             if next_progress > 1.03:
-                raise RuntimeError("Contact expert overshot the physical path")
+                raise GoalNotReached("Contact expert overshot the physical path")
             # Keep the pad moving along its nominal surface path while the free
             # body trails by at most 1.5 waypoints; a stationary pad cannot pull
             # the object forward, and the stall gate above still rejects a lost
@@ -581,13 +565,18 @@ def _surface(env, motion, path, quaternions, layout):
     _settle_success(env, motion)
 
 
-def _gears(env, motion, path, quaternions):
+def _approach_and_pinch(env, motion, path, quaternions, **move_options):
     env.action[:, -1] = 1.
     env.expert_phase = 0
     for index in (0, 1):
-        _move(env, motion, *path[index], duration=2., quaternion=quaternions[index], converge=True, planned=index == 0)
+        _move(env, motion, *path[index], duration=None if index == 0 else 2.0,
+              quaternion=quaternions[index], converge=True, planned=index == 0, **move_options)
     env.expert_phase = 1
     _pinch(env, motion)
+
+
+def _gears(env, motion, path, quaternions):
+    _approach_and_pinch(env, motion, path, quaternions)
     # Orbiting an off-centre grip swings the pads around the hub at a radius;
     # the hex then walks out from under one pad and the case follows it in.
     # Centre the TCP on the measured knob axis before the yaw sweep.
@@ -623,9 +612,7 @@ def _ramp_gear_turn(env, motion, point, angle, duration):
 
     robot = env.scene["robot"]
     q = robot.data.body_quat_w[0, robot.body_names.index("panda_hand")].cpu().tolist()
-    start = Rotation.from_quat([*q[1:], q[0]])
-    if not math.isfinite(angle) or not math.isfinite(duration) or duration <= 0:
-        raise ValueError("Gear turn needs a finite angle and positive duration")
+    start = Rotation.from_quat(q, scalar_first=True)
     initial = previous = _state(env)["input_angle_rad"]
     point = np.asarray(point).copy()
     center = grasp_point(env)
@@ -645,7 +632,7 @@ def _ramp_gear_turn(env, motion, point, angle, duration):
     window = max(1, round(1.8/env.step_dt))
     for index in range(1, steps+1):
         sample = _state(env)
-        if env.progress.result.get("success", False):
+        if env.progress.result["success"]:
             return
         low = min(sample["left_gel_force_n"], sample["right_gel_force_n"])
         if low < .06:
@@ -660,7 +647,6 @@ def _ramp_gear_turn(env, motion, point, angle, duration):
         turn = direction*command
         orbit = Rotation.from_euler("z", turn)
         rotation = orbit*start
-        x, y, z, w = rotation.as_quat()
         yaw = rotation.as_euler("xyz")[2]
         # Pad shear is the force on the sensor: positive Z means the hand is
         # pushing the hub down. Relax this parasitic load before it consumes
@@ -668,23 +654,23 @@ def _ramp_gear_turn(env, motion, point, angle, duration):
         axial = sum(sample[f"{side}_gel_tangent_force_w_n"][2] for side in ("left", "right"))
         axial_offset = float(np.clip(axial_offset+np.clip(axial*.001,-.00005,.00005),-.001,.001))
         state = _move(env, motion, center+orbit.apply(offset)+[0.,0.,axial_offset], yaw, duration=env.step_dt,
-                      quaternion=[w, x, y, z], grasp=True, sliding=True)
+                      quaternion=rotation.as_quat(scalar_first=True).tolist(), grasp=True, sliding=True)
         if index % window == 0:
             current = state["input_angle_rad"]
             stalled = stalled+1 if direction*(current-previous) <= 1e-4 else 0
             if stalled >= 8:
-                raise RuntimeError("Contact expert could not rotate the gear through its hub grasp")
+                raise GoalNotReached("Contact expert could not rotate the gear through its hub grasp")
             previous = current
-    raise RuntimeError("Contact expert could not complete the measured gear turn through its hub grasp")
+    raise GoalNotReached("Contact expert could not complete the measured gear turn through its hub grasp")
 
 
 def _correct_cup_target(env, position, yaw):
     """Compensate bounded measured cup/hand drift before hook insertion."""
     from scipy.spatial.transform import Rotation
     from benchmark.tasks.extra.interaction import _rotation
-    from benchmark.tasks.extra.contact_assets import asset_specs
+    from benchmark.tasks.extra.contact_assets import CONTACT_GEOMETRY
 
-    geometry = asset_specs()["extra_hanging_mug"]
+    geometry = CONTACT_GEOMETRY["extra_hanging_mug"]
     sample = _state(env)
     handle = np.asarray(sample["object_position_w_m"])+_rotation(
         sample["object_quaternion_wxyz"]).apply(geometry["handle_center_local_m"])
@@ -692,24 +678,17 @@ def _correct_cup_target(env, position, yaw):
     offset = np.asarray(geometry["handle_center_local_m"])-geometry["handle_grip_center_local_m"]
     correction = tcp-handle+Rotation.from_euler("z", yaw).apply(offset)
     if np.linalg.norm(correction) > .012:
-        raise RuntimeError("Held cup drift exceeded the bounded insertion correction")
+        raise GoalNotReached("Held cup drift exceeded the bounded insertion correction")
     return np.asarray(position)+correction
 
 
 def _hang(env, motion, path, quaternions):
-    if len(path) != 7:
-        raise ValueError("Hanging path must contain approach, grasp, lift, prethread, thread, lower and retreat")
     # The raised hollow grip and integral rails carry the cup through both gels.
-    env.action[:, -1] = 1.
-    env.expert_phase = 0
-    for index in (0, 1):
-        _move(env, motion, *path[index], duration=2., quaternion=quaternions[index], converge=True, planned=index == 0)
-    env.expert_phase = 1
-    _pinch(env, motion)
+    _approach_and_pinch(env, motion, path, quaternions)
     motion.cup_carry_servo = True
     motion.cup_closure_floor = max(-1., float(env.action[0, -1])-.03)
     before = np.asarray(_state(env)["object_position_w_m"])
-    state = _move(env, motion, *path[2], duration=3., quaternion=quaternions[2], converge=True, grasp=True,
+    state = _move(env, motion, *path[2], quaternion=quaternions[2], grasp=True,
                   planned=True, payload=True)
     _lift_check(env, before, state)
     env.expert_phase = 2
@@ -734,22 +713,22 @@ def _hang(env, motion, path, quaternions):
                 state = _move(env, motion, target, path[index][1], duration=env.step_dt,
                               quaternion=quaternions[index], grasp=True)
         else:
-            state = _move(env, motion, *path[index], duration=2., quaternion=quaternions[index], grasp=True,
+            state = _move(env, motion, *path[index], duration=None if index == 3 else 2.0, quaternion=quaternions[index], grasp=True,
                           converge=True, planned=index == 3, payload=index == 3)
         _grasp_load(env, state)
     goal = env.task["goals"][0]
     if not state["hook_through_handle"] or state["lowering_m"] < goal["minimum_lowering_m"]:
-        raise RuntimeError("Contact expert did not physically thread and lower the mug before release")
+        raise GoalNotReached("Contact expert did not physically thread and lower the mug before release")
     _unload_hook(env, motion, path[5][1])
     env.expert_phase = 3
     _release_hook(env, motion)
     # Let the released swing decay before retreat crosses the clearance envelope.
     for _ in range(math.ceil(5./env.step_dt)):
         _step(env,motion)
-        if env.progress.result.get("success",False):
+        if env.progress.result["success"]:
             break
     else:
-        raise RuntimeError("Released mug did not earn its original stable hold")
+        raise GoalNotReached("Released mug did not earn its original stable hold")
     _move(env, motion, *path[6], duration=1., quaternion=quaternions[6], converge=True)
     _settle_success(env, motion)
 
@@ -770,7 +749,7 @@ def _unload_hook(env, motion, yaw):
     frame = env.scene["ee_frame"].data
     anchor = frame.target_pos_w[0, 0].cpu().numpy().copy()
     q = frame.target_quat_w[0, 0].cpu().tolist()
-    tangent = Rotation.from_quat([*q[1:], q[0]]).apply([1.0, 0.0, 0.0])
+    tangent = Rotation.from_quat(q, scalar_first=True).apply([1.0, 0.0, 0.0])
     tangent[2] = 0.0
     tangent /= np.linalg.norm(tangent)
     command = float(env.action[0, -1])
@@ -781,7 +760,7 @@ def _unload_hook(env, motion, yaw):
         _grasp_load(env, state)
         fraction = state["hook_up_force_n"] / weight
         if fraction > goal["max_hook_weight_fraction"]:
-            raise RuntimeError("Gravity handoff overloaded the hook before release")
+            raise GoalNotReached("Gravity handoff overloaded the hook before release")
         loaded = fraction >= goal["min_hook_weight_fraction"] and state["other_support_force_n"] <= goal["max_other_support_force_n"]
         quiet = quiet + 1 if loaded else 0
         if quiet >= 3:
@@ -790,7 +769,7 @@ def _unload_hook(env, motion, yaw):
             state = _state(env)
             fraction = state["hook_up_force_n"] / weight
             if not goal["min_hook_weight_fraction"] <= fraction <= goal["max_hook_weight_fraction"]:
-                raise RuntimeError("Hook transfer did not retain its full-weight support")
+                raise GoalNotReached("Hook transfer did not retain its full-weight support")
             return
         low = min(state["left_gel_force_n"], state["right_gel_force_n"])
         if low > target + 0.002:
@@ -807,7 +786,7 @@ def _unload_hook(env, motion, yaw):
             settling = False
             offset = 0.00005 * math.sin(2 * math.pi * 4 * (index + 1) * env.step_dt) if fraction >= 0.2 else 0.0
             _move(env, motion, anchor + tangent * offset, yaw, duration=env.step_dt, quaternion=q, grasp=True)
-    raise RuntimeError("Gravity handoff did not complete its unchanged hook load contract")
+    raise GoalNotReached("Gravity handoff did not complete its unchanged hook load contract")
 
 
 def _balance_hook_com(env, motion):
@@ -824,7 +803,7 @@ def _balance_hook_com(env, motion):
         state = _state(env)
         _housing_load(state)
         if not state["hook_through_handle"]:
-            raise RuntimeError("Cup lost its loaded hook during COM alignment")
+            raise GoalNotReached("Cup lost its loaded hook during COM alignment")
         if state["hook_up_force_n"] < .8*weight:
             # A lateral correction can temporarily share weight with the
             # jaws. Hold the command until the loaded pivot is restored.
@@ -841,9 +820,9 @@ def _balance_hook_com(env, motion):
         # its surface contact centroid moves as the bail rotates.
         point -= axis*np.clip(error, -.000025, .000025)
         if np.linalg.norm(point-origin) > .0015+1e-9:
-            raise RuntimeError("Cup COM correction exceeded its bounded 1.5 mm TCP stroke")
+            raise GoalNotReached("Cup COM correction exceeded its bounded 1.5 mm TCP stroke")
         _move(env, motion, point, 0., duration=env.step_dt, quaternion=quaternion, grasp=True)
-    raise RuntimeError("Cup COM did not align beneath the shaft inside the bounded stroke")
+    raise GoalNotReached("Cup COM did not align beneath the shaft inside the bounded stroke")
 
 
 def _release_hook(env, motion):
@@ -865,7 +844,7 @@ def _release_hook(env, motion):
         state = _state(env)
         _housing_load(state)
         if not state["hook_through_handle"]:
-            raise RuntimeError("Mug lost its loaded hook before the jaws cleared")
+            raise GoalNotReached("Mug lost its loaded hook before the jaws cleared")
         settled, loaded = stationary(state), supported(state)
         quiet = quiet + 1 if state["robot_force_n"] < 0.005 and loaded and settled else 0
         if quiet >= 3:
@@ -878,7 +857,7 @@ def _release_hook(env, motion):
                 state = _step(env, motion)
                 _housing_load(state)
                 if not supported(state):
-                    raise RuntimeError("Mug lost its loaded hook support while opening the gripper")
+                    raise GoalNotReached("Mug lost its loaded hook support while opening the gripper")
 
             # Retrace the insertion direction only after the fingers are open.
             from scipy.spatial.transform import Rotation
@@ -886,7 +865,7 @@ def _release_hook(env, motion):
             frame = env.scene["ee_frame"].data
             anchor = frame.target_pos_w[0, 0].cpu().numpy().copy()
             q = frame.target_quat_w[0, 0].cpu().tolist()
-            yaw = Rotation.from_quat([*q[1:], q[0]]).as_euler("xyz")[2]
+            yaw = Rotation.from_quat(q, scalar_first=True).as_euler("xyz")[2]
             _, rotation = env.contact_runtime.pose("hook")
             direction = rotation.apply([0., 1., 0.])
             withdrawal_step = .0002
@@ -898,25 +877,25 @@ def _release_hook(env, motion):
                                   duration=env.step_dt, quaternion=q)
                     _housing_load(state)
                     if not supported(state):
-                        raise RuntimeError("Mug lost its loaded hook while withdrawing along the insertion path")
+                        raise GoalNotReached("Mug lost its loaded hook while withdrawing along the insertion path")
                     if not stationary(state):
                         settled = 0
                         for _ in range(math.ceil(2./env.step_dt)):
                             state = _step(env, motion)
                             _housing_load(state)
                             if not supported(state):
-                                raise RuntimeError("Mug lost its loaded hook while settling during withdrawal")
+                                raise GoalNotReached("Mug lost its loaded hook while settling during withdrawal")
                             settled = settled+1 if stationary(state) else 0
                             if settled >= 3:
                                 break
                         if settled < 3:
-                            raise RuntimeError("Mug did not settle while withdrawing from the hook")
+                            raise GoalNotReached("Mug did not settle while withdrawing from the hook")
                     if state["release_clearance_m"] >= goal["minimum_release_clearance_m"]:
                         break
                 else:
-                    raise RuntimeError("Gripper did not clear the hook's jaw-release envelope")
+                    raise GoalNotReached("Gripper did not clear the hook's jaw-release envelope")
             if state["robot_force_n"] >= goal["release_force_n"]:
-                raise RuntimeError("Gripper remained loaded after withdrawing from the hook")
+                raise GoalNotReached("Gripper remained loaded after withdrawing from the hook")
             return
         # Unload only in the existing stable-hang window; pause the jaws if the
         # cup starts moving or the hook gives up any of the required support.
@@ -924,7 +903,7 @@ def _release_hook(env, motion):
             command = min(1.0, command + 0.0005)
             env.action[:, -1] = command
         _step(env, motion)
-    raise RuntimeError("Loaded, settled jaw release did not clear native robot contact")
+    raise GoalNotReached("Loaded, settled jaw release did not clear native robot contact")
 
 
 
@@ -934,22 +913,15 @@ def _freeze_arm(env):
 
 
 def _slip(env, motion, path, quaternions):
-    env.action[:, -1] = 1.
-    env.expert_phase = 0
-    for index in (0, 1):
-        # The 2 degree rod-tilt gate leaves less room than the default 0.05 rad
-        # arrival tolerance; align the pads before they can torque the rod.
-        _move(env, motion, *path[index], duration=2., quaternion=quaternions[index], converge=True,
-              planned=index == 0, rotation_tolerance=.015)
-    env.expert_phase = 1
-    _pinch(env, motion)
+    # Align the pads before contact to stay within the 2 degree rod-tilt gate.
+    _approach_and_pinch(env, motion, path, quaternions, rotation_tolerance=.015)
     preload_command = float(env.action[0, -1])
     before = np.asarray(_state(env)["object_position_w_m"])
     # The low departure remains below reference arming. The remaining lift
     # follows one collision-checked, smoothly subdivided joint trajectory.
     lift_quaternion = _prepare_slip_lift(env, motion, path[2][1], quaternions[2])
-    state = _move(env, motion, *path[2], duration=6., quaternion=lift_quaternion, grasp=True,
-                  rotation_tolerance=.015, planned=True, payload=True, converge=True, repeat_factor=8)
+    state = _move(env, motion, *path[2], quaternion=lift_quaternion, grasp=True,
+                  rotation_tolerance=.015, planned=True, payload=True, repeat_factor=8)
     _lift_check(env, before, state)
     if not state["slip_armed"]:
         _balance_grasp(env, motion)
@@ -968,7 +940,7 @@ def _slip(env, motion, path, quaternions):
         if settled >= .4:
             break
     if settled < .4:
-        raise RuntimeError(f"Contact expert could not settle the suspended rod before slip "
+        raise GoalNotReached(f"Contact expert could not settle the suspended rod before slip "
                            f"(minimum tilt {minimum_tilt:.4f} rad)")
     env.expert_phase = 2
     goal = env.task["goals"][0]
@@ -979,17 +951,17 @@ def _slip(env, motion, path, quaternions):
     mode = "unload"
     quiet = 0
     held = 0
-    for index in range(math.ceil(60.0 / env.step_dt)):
+    for _ in range(math.ceil(60.0 / env.step_dt)):
         state = _state(env)
         _sliding_load(state)
         if not state["slip_armed"] or not state["suspended"]:
             raise RuntimeError("Pulsed slip lost its unsupported native reference")
-        if env.progress.result.get("success", False):
+        if env.progress.result["success"]:
             env.expert_phase = 4
             return
         displacement, speed = (state["axial_slip_m"], max(0.0, state["axial_speed_m_s"]))
         if displacement > target + tolerance - 0.0005:
-            raise RuntimeError("Pulsed slip exceeded its bounded arrest margin")
+            raise GoalNotReached("Pulsed slip exceeded its bounded arrest margin")
         stopping = speed * (2.0 * env.step_dt) + speed * speed / (2.0 * 0.5 * 9.81)
         if mode in ("unload", "slide"):
             if displacement + stopping >= target - 0.001:
@@ -1016,11 +988,11 @@ def _slip(env, motion, path, quaternions):
                 mode = "arrest"
                 quiet = 0
             elif held > math.ceil(3.0 / env.step_dt):
-                raise RuntimeError("Pulsed slip failed the native stable hold")
+                raise GoalNotReached("Pulsed slip failed the native stable hold")
         env.action[:, -1] = command
         _step(env, motion)
 
-    raise RuntimeError("Pulsed slip did not complete within its physical episode budget")
+    raise GoalNotReached("Pulsed slip did not complete within its physical episode budget")
 
 
 def execute_contact(env, motion):
@@ -1028,15 +1000,13 @@ def execute_contact(env, motion):
     from benchmark.tasks.extra.interaction import interaction_path, path_quaternions, _rotation
 
     kind = env.task["episode_config"]["task_type"]
-    if kind not in {"push", "roll", "gears", "hang", "slip"}:
-        raise ValueError(f"No contact expert for {kind}")
     _state(env)
+    if kind == "roll":
+        return _roll_two_pad(env, motion)
     path = interaction_path(env)
     quaternions = path_quaternions(env, path)
-    if len(path) < 3 or len(quaternions) != len(path):
-        raise ValueError("Contact expert requires a complete shared path and matching orientations")
-    if kind in {"push", "roll"}:
+    if kind == "push":
         layout = _rotation(env.reset_poses["mechanism"]["quaternion_wxyz"])
-        (_roll_two_pad if kind == "roll" else _surface)(env, motion, path, quaternions, layout)
+        _surface(env, motion, path, quaternions, layout)
     else:
         {"gears": _gears, "hang": _hang, "slip": _slip}[kind](env, motion, path, quaternions)

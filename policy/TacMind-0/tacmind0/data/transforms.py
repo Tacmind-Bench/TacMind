@@ -11,12 +11,7 @@ import torch
 from loguru import logger
 from PIL import Image
 
-from tacmind0.constants.robot import (
-    HISTORY_TOKENS_PER_IMAGE,
-    ActionMode,
-    RobotStateDesc,
-)
-from tacmind0.constants.tactile import TACTILE_TOKEN, TACTILE_TOKEN_ID
+from tacmind0.constants.robot import ActionMode, RobotStateDesc
 from tacmind0.data.augmentations import TransformPipeline
 from tacmind0.data.normalize import NormStats, NormStatsFile, load_norm_stats_file
 
@@ -29,6 +24,17 @@ def _state_desc_value(desc: RobotStateDesc | str) -> str:
 
 def _format_state_descs(descs) -> list[str]:
     return sorted(_state_desc_value(desc) for desc in descs)
+
+
+def _keep_absolute_commands(converted, action, state_desc, non_delta_ids):
+    indices = [
+        i
+        for i, desc in enumerate(state_desc)
+        if _state_desc_value(desc) in non_delta_ids
+    ]
+    if indices:
+        converted[..., indices] = action[..., indices]
+    return converted
 
 
 class Pipeline:
@@ -52,15 +58,7 @@ class Pipeline:
 
 
 class PixelTransform:
-    """Apply an image augmentation pipeline to ``data["images"]`` in list order.
-
-    Also transforms ``data["history_images"]`` when present, padding and resizing
-    them before the model's image processor, as in inference.
-
-    Args:
-        transform_pipeline: Albumentations-style pipeline that accepts an
-            ``image`` keyword and returns a mapping containing ``"image"``.
-    """
+    """Apply a shared or per-view augmentation pipeline to ``data["images"]``."""
 
     def __init__(
         self,
@@ -77,43 +75,26 @@ class PixelTransform:
         self.transform_pipeline = transform_pipeline
         self.image_pipelines = image_pipelines
 
-    def _transform_images(self, images, pipelines=None):
+    def __call__(self, data):
+        images = data["images"]
+        pipelines = self.image_pipelines
         if pipelines is None:
-            pipeline = self.transform_pipeline
-            if pipeline is None:
-                pipeline = self.image_pipelines[0]
-            pipelines = [pipeline] * len(images)
+            pipelines = [self.transform_pipeline] * len(images)
         elif len(pipelines) != len(images):
             raise ValueError(
                 "image_pipelines must contain one pipeline per current image"
             )
-        return [
+        data["images"] = [
             Image.fromarray(
                 pipeline(image=np.array(image))["image"],
                 mode="RGB",
             )
             for image, pipeline in zip(images, pipelines, strict=True)
         ]
-
-    def __call__(self, data):
-        data["images"] = self._transform_images(data["images"], self.image_pipelines)
-        history_images = data.get("history_images")
-        if history_images:
-            data["history_images"] = self._transform_images(history_images)
         return data
 
 
-class Normalize:
-    """Normalize numeric sample fields using precomputed dataset statistics.
-
-    Args:
-        norm_stats_path: Path to a JSON file containing a ``norm_stats`` object.
-        norm_keys: Sample keys to normalize in place.
-        use_quantiles: If ``True``, clip and scale values with q01/q99
-            quantiles to the range ``[-1, 1]``. If ``False``, standardize with
-            mean and standard deviation.
-    """
-
+class _NormalizationTransform:
     def __init__(
         self,
         norm_stats_path: str,
@@ -133,15 +114,19 @@ class Normalize:
         robot_type = data.get("meta_data", {}).get("robot_type")
         norm_stats = self.norm_stats_file.select(robot_type)
         for key in self.norm_keys:
-            if key not in norm_stats:
-                continue
-            if key not in data:
-                continue
-            data[key] = self._normalize(data[key], norm_stats[key])
+            if key in data and key in norm_stats:
+                arr = np.asarray(data[key], dtype=np.float32)
+                data[key] = self._transform(arr, norm_stats[key])
         return data
 
-    def _normalize(self, arr, stats: NormStats):
-        arr = np.asarray(arr, dtype=np.float32)
+    def _transform(self, arr: np.ndarray, stats: NormStats) -> np.ndarray:
+        raise NotImplementedError
+
+
+class Normalize(_NormalizationTransform):
+    """Normalize sample fields with dataset quantiles or mean and deviation."""
+
+    def _transform(self, arr: np.ndarray, stats: NormStats) -> np.ndarray:
         if self.use_quantiles:
             if stats.q01 is None or stats.q99 is None:
                 raise ValueError("q01 and q99 are required for quantile normalization")
@@ -156,39 +141,10 @@ class Normalize:
         return ((arr - mean) / (std + 1e-6)).astype(np.float32)
 
 
-class Denormalize:
-    """Invert normalization for numeric sample fields.
+class Denormalize(_NormalizationTransform):
+    """Invert dataset quantile scaling or mean and deviation standardization."""
 
-    Args:
-        norm_stats_path: Path to a JSON file containing a ``norm_stats`` object.
-        norm_keys: Sample keys to denormalize when both the key and statistics
-            are present.
-        use_quantiles: If ``True``, invert q01/q99 scaling from ``[-1, 1]``.
-            If ``False``, invert mean/std standardization.
-    """
-
-    def __init__(
-        self,
-        norm_stats_path: str,
-        norm_keys: list[str],
-        use_quantiles: bool = True,
-        norm_stats_file: NormStatsFile | None = None,
-    ):
-        self.norm_stats_file = norm_stats_file or load_norm_stats_file(norm_stats_path)
-        self.norm_stats = self.norm_stats_file.norm_stats
-        self.norm_keys = norm_keys
-        self.use_quantiles = use_quantiles
-
-    def __call__(self, data, **kw):
-        robot_type = data.get("meta_data", {}).get("robot_type")
-        norm_stats = self.norm_stats_file.select(robot_type)
-        for key in self.norm_keys:
-            if key in data and key in norm_stats:
-                data[key] = self._denormalize(data[key], norm_stats[key])
-        return data
-
-    def _denormalize(self, arr, stats: NormStats):
-        arr = np.asarray(arr, dtype=np.float32)
+    def _transform(self, arr: np.ndarray, stats: NormStats) -> np.ndarray:
         if self.use_quantiles:
             if stats.q01 is None or stats.q99 is None:
                 raise ValueError(
@@ -284,7 +240,6 @@ class BuildActionChunk:
             read_key = "action"
             start = frame_index
         else:
-            assert "state" in data, "Either 'action' or 'state' must be present in data"
             read_key = "state"
             start = frame_index + 1
 
@@ -299,9 +254,6 @@ class BuildActionChunk:
                 "No valid action or state values found in episode"
             )
             values.append(last_value)
-        assert len(values) == self.action_horizon, (
-            f"Expected {self.action_horizon} values, got {len(values)}"
-        )
 
         data["action"] = np.stack(values, axis=0)[None, ...]
         data["action_mask"] = np.ones_like(data["action"], dtype=bool)
@@ -362,16 +314,9 @@ class ActionRelative:
         assert "state_desc" in data["meta_data"], (
             "state_desc must be present in meta_data to compute relative action"
         )
-        state_desc = data["meta_data"]["state_desc"]
-        non_delta_indices = [
-            i
-            for i, sid in enumerate(state_desc)
-            if _state_desc_value(sid) in self.non_delta_ids
-        ]
-        if non_delta_indices:
-            relative[..., non_delta_indices] = action[..., non_delta_indices]
-
-        data["action"] = relative
+        data["action"] = _keep_absolute_commands(
+            relative, action, data["meta_data"]["state_desc"], self.non_delta_ids
+        )
         return data
 
 
@@ -415,30 +360,15 @@ class BuildAction:
         self.action_mode = action_mode
         self.non_delta_ids = {_state_desc_value(desc) for desc in non_delta_ids}
 
+        transforms = [BuildActionChunk(action_horizon)]
         if action_mode == ActionMode.RELATIVE:
-            self.build_pipeline = self._build_relative_action_pipeline()
-        elif action_mode == ActionMode.ABSOLUTE:
-            self.build_pipeline = self._build_absolute_action_pipeline()
-        else:
+            transforms.append(ActionRelative(non_delta_ids=list(self.non_delta_ids)))
+        elif action_mode != ActionMode.ABSOLUTE:
             raise ValueError(f"Unsupported action_mode: {action_mode}")
+        self.build_pipeline = Pipeline(transforms)
 
     def __str__(self):
         return f"BuildAction({self.build_pipeline})"
-
-    def _build_relative_action_pipeline(self):
-        return Pipeline(
-            [
-                BuildActionChunk(self.action_horizon),
-                ActionRelative(non_delta_ids=list(self.non_delta_ids)),
-            ]
-        )
-
-    def _build_absolute_action_pipeline(self):
-        return Pipeline(
-            [
-                BuildActionChunk(self.action_horizon),
-            ]
-        )
 
     def __call__(self, data, **kw):
         return self.build_pipeline(data, **kw)
@@ -483,16 +413,9 @@ class ActionAbsolute:
         assert "state_desc" in data["meta_data"], (
             "state_desc must be present in meta_data to compute absolute action"
         )
-        state_desc = data["meta_data"]["state_desc"]
-        non_delta_indices = [
-            i
-            for i, sid in enumerate(state_desc)
-            if _state_desc_value(sid) in self.non_delta_ids
-        ]
-        if non_delta_indices:
-            abs_action[..., non_delta_indices] = data["action"][..., non_delta_indices]
-
-        data["action"] = abs_action
+        data["action"] = _keep_absolute_commands(
+            abs_action, data["action"], data["meta_data"]["state_desc"], self.non_delta_ids
+        )
         return data
 
 
@@ -500,23 +423,16 @@ class ChatTokenization:
     """Tokenize a multimodal robot sample with a chat template.
 
     Current-view images are interleaved via the processor chat template.
-    Optional history images use ``<unused0>`` placeholders
-    (``HISTORY_TOKENS_PER_IMAGE`` per image) and are injected separately in the
-    model prefix forward.
-
-    Tactile samples use current images first, one reserved CLS slot, then text.
+    Tactile pixels accompany the native image/text prompt for FiLM fusion.
     The same transform is used for policy training and inference.
 
     Args:
-        processor: Multimodal processor or tokenizer-compatible object with
-            ``apply_chat_template``.
+        processor: Multimodal processor with a tokenizer and ``apply_chat_template``.
         n_bins: Number of bins used when discretizing normalized state values.
         max_length: Maximum token length. Only task text is shortened;
             None keeps the complete input.
         image_prompts: Prompt labels zipped with ``data["images"]`` in order.
         add_state: Whether to append a discretized state text field.
-        is_history: Whether to insert history-image placeholders and emit
-            ``history_pixel_values`` / ``history_mask``.
         enable_logging: Whether to log the decoded tokenized prompt.
     """
 
@@ -527,22 +443,15 @@ class ChatTokenization:
         max_length: int | None = 1024,
         image_prompts: list[str] | None = None,
         add_state: bool = True,
-        is_history: bool = False,
         enable_logging: bool = False,
     ):
         self.processor = processor
-        self.tokenizer = (
-            processor.tokenizer if hasattr(processor, "tokenizer") else processor
-        )
+        self.tokenizer = processor.tokenizer
         self.n_bins = n_bins
         self.max_length = max_length
         self.image_prompts = image_prompts or []
         self.add_state = add_state
-        self.is_history = is_history
         self.enable_logging = enable_logging
-        self.history_placeholder_token_id = self.tokenizer.convert_tokens_to_ids(
-            "<unused0>"
-        )
 
     def action_to_bin_tokens(self, action: np.ndarray, n_bins: int = 256) -> list[int]:
         """Convert normalized continuous action values to integer bin IDs.
@@ -562,11 +471,6 @@ class ChatTokenization:
 
     def __call__(self, data):
         has_tactile = "tactile_pixel_values" in data
-        if has_tactile:
-            if self.is_history:
-                raise ValueError("TacMind-0 uses current images and tactile history")
-            if self.tokenizer.convert_tokens_to_ids(TACTILE_TOKEN) != TACTILE_TOKEN_ID:
-                raise ValueError("TacMind-0 requires the Gemma3 <unused2> token at ID 8")
         meta = data.get("meta_data", {})
         text_parts = []
         if meta.get("robot_type") is not None:
@@ -582,21 +486,6 @@ class ChatTokenization:
         text_parts.append(f"Task: {data['prompt']}.\n")
         task_content = {"type": "text", "text": "".join(text_parts)}
         user_content = [task_content]
-
-        history_pixel_values = None
-        history_mask = None
-        if self.is_history:
-            history_images = data.get("history_images") or []
-            user_content[-1]["text"] += "History images: "
-            user_content[-1]["text"] += "<unused0>" * (
-                HISTORY_TOKENS_PER_IMAGE * len(history_images)
-            )
-            normalized = [image.convert("RGB") for image in history_images]
-            if normalized:
-                history_pixel_values = self.processor.image_processor(
-                    images=normalized,
-                    return_tensors="pt",
-                )["pixel_values"]
 
         for prompt, image in zip(self.image_prompts, data["images"], strict=True):
             label = f"{prompt} image: "
@@ -619,27 +508,16 @@ class ChatTokenization:
                     ),
                 }
             )
-        if has_tactile:
-            # Keep the CLS slot before all task/state text. Chat control tokens
-            # and image delimiters are still supplied by the processor.
-            images = [item for item in user_content if item["type"] == "image"]
-            text = [item for item in user_content if item["type"] == "text"]
-            user_content = images + [{"type": "text", "text": TACTILE_TOKEN}] + text
         messages = [{"role": "user", "content": user_content}]
 
         def render():
-            inputs = self.processor.apply_chat_template(
+            return self.processor.apply_chat_template(
                 messages,
                 tokenize=True,
                 add_generation_prompt=True,
                 return_dict=True,
                 return_tensors="pt",
             )
-            if has_tactile:
-                tactile_count = (inputs["input_ids"] == TACTILE_TOKEN_ID).sum(dim=1)
-                if not torch.all(tactile_count == 1):
-                    raise ValueError("TacMind-0 requires exactly one reserved tactile CLS slot")
-            return inputs
 
         inputs = render()
         if self.max_length is not None and inputs["input_ids"].shape[1] > self.max_length:
@@ -675,17 +553,12 @@ class ChatTokenization:
                 decode_text,
             )
             logger.info(f"Decoded input_ids: {decode_text_collapsed}")
-        token_type_ids = inputs["token_type_ids"]
-        if has_tactile:
-            tactile_mask = inputs["input_ids"] == TACTILE_TOKEN_ID
-            if self.max_length is not None and inputs["input_ids"].shape[1] > self.max_length:
-                raise ValueError("Image, tactile and state tokens exceed max_length")
-            token_type_ids = token_type_ids.masked_fill(tactile_mask, 0)
-        if self.is_history:
-            history_mask = inputs["input_ids"] == self.history_placeholder_token_id
-            # Mark ``<unused0>`` history slots as image tokens (type=1).
-            token_type_ids = token_type_ids.clone()
-            token_type_ids[history_mask] = 1
+        if (
+            has_tactile
+            and self.max_length is not None
+            and inputs["input_ids"].shape[1] > self.max_length
+        ):
+            raise ValueError("Image and state tokens exceed max_length")
         return {
             "action": torch.from_numpy(data["action"]) if "action" in data else None,
             "action_mask": (
@@ -694,13 +567,9 @@ class ChatTokenization:
             "input_ids": inputs["input_ids"],
             "attention_mask": inputs["attention_mask"],
             "pixel_values": inputs["pixel_values"],
-            "token_type_ids": token_type_ids,
-            "history_pixel_values": history_pixel_values,
-            "history_mask": history_mask,
+            "token_type_ids": inputs["token_type_ids"],
             **(
-                {"tactile_pixel_values": data["tactile_pixel_values"]}
-                if "tactile_pixel_values" in data
-                else {}
+                {"tactile_pixel_values": data["tactile_pixel_values"]} if has_tactile else {}
             ),
         }
 

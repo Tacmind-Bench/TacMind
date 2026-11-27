@@ -8,8 +8,6 @@ DEFAULTS = {
     "tactile_batch_size": 16,
     "tactile_lr": 1e-5,
     "train_scope": "encoder_only",
-    "validation_fraction": 0.1,
-    "validation_batches": 100,
     "sigreg_weight": 0.09,
     "frs_steps": 10000,
     "frs_batch_size": 2,

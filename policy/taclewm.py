@@ -119,10 +119,6 @@ def main(argv=None):
     output.mkdir(parents=True, exist_ok=True)
     (output / "run_config.json").write_text(json.dumps(cfg, indent=2))
     env = worker_environment()
-    # An unrelated server run must not turn this new training job into a resume.
-    for key in list(env):
-        if key.startswith("TACBENCH_INIT_") or key == "TACBENCH_RESUME_CKPT":
-            env.pop(key)
     env.update(
         STABLEWM_HOME=str(output / "cache"),
         HF_HUB_OFFLINE="1",

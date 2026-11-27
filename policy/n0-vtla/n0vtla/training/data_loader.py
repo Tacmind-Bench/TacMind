@@ -152,20 +152,6 @@ class FakeDataset(Dataset):
         return self._num_samples
 
 
-class IndexFilteredDataset(Dataset[T_co]):
-    """Wrap a dataset and expose only the selected indices."""
-
-    def __init__(self, dataset: Dataset[T_co], indices: Sequence[int]):
-        self._dataset = dataset
-        self._indices = tuple(int(index) for index in indices)
-
-    def __getitem__(self, index: SupportsIndex) -> T_co:
-        return self._dataset[self._indices[index.__index__()]]
-
-    def __len__(self) -> int:
-        return len(self._indices)
-
-
 class LocalLeRobotV3Dataset(Dataset[dict]):
     """Minimal local dataset wrapper for LeRobot v3 roots used by n0vtla training."""
 
@@ -549,20 +535,6 @@ def _load_episodes_v3(repo_path: pathlib.Path) -> dict[int, dict]:
     return episodes
 
 
-def _load_episode_lengths(repo_path: pathlib.Path) -> list[int]:
-    if (repo_path / "meta" / "episodes.jsonl").is_file():
-        episodes_path = repo_path / "meta" / "episodes.jsonl"
-        with episodes_path.open(encoding="utf-8") as f:
-            return [int(json.loads(line)["length"]) for line in f]
-
-    if (repo_path / "meta" / "episodes").is_dir():
-        return [int(row["length"]) for _, row in sorted(_load_episodes_v3(repo_path).items())]
-
-    episodes_path = repo_path / "meta" / "episodes.jsonl"
-    with episodes_path.open(encoding="utf-8") as f:
-        return [int(json.loads(line)["length"]) for line in f]
-
-
 def _iter_string_leaves(tree: object) -> Iterator[str]:
     if isinstance(tree, str):
         yield tree
@@ -666,23 +638,10 @@ def _decode_video_frames_precise_pyav(
     dist = torch.cdist(query_tensor[:, None], loaded_ts[:, None], p=1)
     min_dist, argmin = dist.min(1)
     tol = max(tolerance_s, 0.5 / max(fps, 1.0))
-    is_within_tol = min_dist < tol
-    if not bool(is_within_tol.all()):
-        worst = float(min_dist.max())
-        if worst > 2.0:
-            raise AssertionError(
-                f"Query timestamps violate even the 2s fallback tolerance ({min_dist[~is_within_tol]})."
-                f"\nqueried: {query_tensor}\nloaded: {loaded_ts}\nvideo: {path_str}"
-            )
-        warned = getattr(_decode_video_frames_precise_pyav, "_warned", None)
-        if warned is None:
-            warned = set()
-            _decode_video_frames_precise_pyav._warned = warned  # noqa: SLF001
-        if path_str not in warned:
-            warned.add(path_str)
-            logging.warning(
-                "video shorter than parquet (nearest-frame fallback, max gap %.3fs): %s", worst, path_str
-            )
+    worst = float(min_dist.max())
+    if worst >= tol:
+        raise ValueError(f"Video timestamps differ from the dataset by up to {worst:.3f}s "
+                         f"(tolerance {tol:.3f}s): {path_str}")
 
     closest_frames = torch.stack(
         [torch.from_numpy(np.ascontiguousarray(decoded_frames[idx.item()])).permute(2, 0, 1) for idx in argmin]
@@ -706,93 +665,6 @@ def _enable_precise_pyav_for_lerobot() -> None:
         return
     lerobot_dataset.decode_video_frames = _decode_video_frames_precise_pyav_compat
     setattr(lerobot_dataset, "_n0vtla_precise_pyav_enabled", True)
-
-
-def _load_excluded_episode_indices(repo_path: pathlib.Path, total_episodes: int) -> set[int]:
-    metadata_path = repo_path / "metadata.json"
-    if not metadata_path.is_file():
-        logging.info("Anomaly filtering requested for %s, but metadata.json was not found; skipping.", repo_path)
-        return set()
-
-    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    anomaly_entries = metadata.get("anomaly_episodes") or []
-    raw_indices: list[int] = []
-    for entry in anomaly_entries:
-        if isinstance(entry, int):
-            raw_indices.append(entry)
-            continue
-        if isinstance(entry, dict):
-            episode_index = entry.get("episodeIndex", entry.get("episode_index"))
-            if episode_index is not None:
-                raw_indices.append(int(episode_index))
-
-    if not raw_indices:
-        return set()
-
-    # Current ARX metadata stores episode indices as 1-based integers, but keep a 0-based fallback for safety.
-    if 0 in raw_indices:
-        normalized_indices = {index for index in raw_indices if 0 <= index < total_episodes}
-    else:
-        normalized_indices = {index - 1 for index in raw_indices if 1 <= index <= total_episodes}
-
-    dropped_indices = set(raw_indices) - (
-        normalized_indices if 0 in raw_indices else {index + 1 for index in normalized_indices}
-    )
-    if dropped_indices:
-        logging.warning(
-            "Ignoring out-of-range anomaly episode indices for %s: %s",
-            repo_path,
-            sorted(dropped_indices),
-        )
-
-    return normalized_indices
-
-
-def _build_non_anomalous_indices(repo_ids: Sequence[str]) -> list[int]:
-    kept_indices: list[int] = []
-    global_frame_offset = 0
-    total_removed_frames = 0
-    total_removed_episodes = 0
-
-    for repo_id in repo_ids:
-        repo_path = pathlib.Path(repo_id)
-        if not repo_path.is_dir():
-            logging.warning(
-                "Anomaly filtering only supports local LeRobot dataset roots. Skipping filtering for %s.",
-                repo_id,
-            )
-            return []
-
-        episode_lengths = _load_episode_lengths(repo_path)
-        excluded_episode_indices = _load_excluded_episode_indices(repo_path, len(episode_lengths))
-
-        repo_frame_offset = global_frame_offset
-        removed_frames = 0
-        for episode_index, episode_length in enumerate(episode_lengths):
-            if episode_index in excluded_episode_indices:
-                removed_frames += episode_length
-            else:
-                kept_indices.extend(range(global_frame_offset, global_frame_offset + episode_length))
-            global_frame_offset += episode_length
-
-        total_removed_frames += removed_frames
-        total_removed_episodes += len(excluded_episode_indices)
-        logging.info(
-            "Filtered anomaly episodes for %s: removed %d/%d episodes and %d/%d frames.",
-            repo_id,
-            len(excluded_episode_indices),
-            len(episode_lengths),
-            removed_frames,
-            global_frame_offset - repo_frame_offset,
-        )
-
-    logging.info(
-        "Anomaly filtering removed %d episodes and %d frames across %d dataset roots.",
-        total_removed_episodes,
-        total_removed_frames,
-        len(repo_ids),
-    )
-    return kept_indices
 
 
 def _disable_lerobot_video_loading(dataset: Dataset) -> None:
@@ -956,14 +828,6 @@ def create_torch_dataset(
     if not include_videos and not (local_roots and all(_is_local_lerobot_v3_root(root) for root in local_roots)):
         _disable_lerobot_video_loading(dataset)
 
-    if data_config.exclude_anomalous_episodes:
-        dataset_roots = repo_ids if repo_ids else (typing.cast(str, data_config.repo_id),)
-        kept_indices = _build_non_anomalous_indices(dataset_roots)
-        if kept_indices:
-            dataset = IndexFilteredDataset(dataset, kept_indices)
-        else:
-            logging.warning("Anomaly filtering produced an empty index set; falling back to the unfiltered dataset.")
-
     if data_config.prompt_from_task:
         if repo_ids:
             raise NotImplementedError("prompt_from_task is not supported with multiple LeRobot dataset roots.")
@@ -1050,6 +914,7 @@ def transform_iterable_dataset(
 def create_data_loader(
     config: _config.TrainConfig,
     *,
+    dataset: Dataset | None = None,
     sharding: jax.sharding.Sharding | None = None,
     shuffle: bool = False,
     num_batches: int | None = None,
@@ -1060,6 +925,7 @@ def create_data_loader(
 
     Args:
         config: The training configuration.
+        dataset: A prepared dataset to use in place of the configured data source.
         sharding: The sharding to use for the data loader (JAX only).
         shuffle: Whether to shuffle the data.
         num_batches: Determines the number of batches to return.
@@ -1069,7 +935,7 @@ def create_data_loader(
     data_config = config.data.create(config.assets_dirs, config.model)
     logging.info(f"data_config: {data_config}")
 
-    if data_config.rlds_data_dir is not None:
+    if dataset is None and data_config.rlds_data_dir is not None:
         return create_rlds_data_loader(
             data_config,
             action_horizon=config.model.action_horizon,
@@ -1085,6 +951,7 @@ def create_data_loader(
         model_config=config.model,
         action_horizon=config.model.action_horizon,
         batch_size=config.batch_size,
+        dataset=dataset,
         sharding=sharding,
         shuffle=shuffle,
         num_batches=num_batches,
@@ -1101,6 +968,7 @@ def create_torch_data_loader(
     action_horizon: int,
     batch_size: int,
     *,
+    dataset: Dataset | None = None,
     sharding: jax.sharding.Sharding | None = None,
     skip_norm_stats: bool = False,
     shuffle: bool = False,
@@ -1115,6 +983,7 @@ def create_torch_data_loader(
         data_config: The data configuration.
         action_horizon: The action horizon.
         batch_size: The batch size.
+        dataset: A prepared dataset to transform and batch.
         sharding: The sharding to use for the data loader. If None, the data loader will
             use a single device sharding.
         skip_norm_stats: Whether to skip data normalization.
@@ -1126,7 +995,11 @@ def create_torch_data_loader(
             execute in the main process.
         seed: The seed to use for shuffling the data.
     """
-    dataset = create_torch_dataset(data_config, action_horizon, model_config)
+    collate_fn = None
+    if dataset is None:
+        dataset = create_torch_dataset(data_config, action_horizon, model_config)
+    elif framework == "pytorch":
+        collate_fn = torch.utils.data.default_collate
     dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
 
     # Use TorchDataLoader for both frameworks
@@ -1159,6 +1032,7 @@ def create_torch_data_loader(
         num_workers=num_workers,
         seed=seed,
         framework=framework,
+        collate_fn=collate_fn,
     )
 
     return DataLoaderImpl(data_config, data_loader)
@@ -1220,6 +1094,7 @@ class TorchDataLoader:
         num_workers: int = 0,
         seed: int = 0,
         framework: str = "jax",
+        collate_fn=None,
     ):
         """Create a PyTorch data loader.
 
@@ -1266,7 +1141,7 @@ class TorchDataLoader:
             num_workers=num_workers,
             multiprocessing_context=mp_context,
             persistent_workers=num_workers > 0,
-            collate_fn=_collate_fn,
+            collate_fn=_collate_fn if collate_fn is None else collate_fn,
             worker_init_fn=_worker_init_fn,
             drop_last=True,
             generator=generator,
@@ -1278,6 +1153,7 @@ class TorchDataLoader:
 
     def __iter__(self):
         num_items = 0
+        sampler = self._data_loader.sampler
         while True:
             data_iter = iter(self._data_loader)
             while True:
@@ -1286,6 +1162,8 @@ class TorchDataLoader:
                 try:
                     batch = next(data_iter)
                 except StopIteration:
+                    if isinstance(sampler, torch.utils.data.DistributedSampler):
+                        sampler.set_epoch(sampler.epoch + 1)
                     break  # We've exhausted the dataset. Create a new iterator and start over.
                 num_items += 1
                 # For JAX, convert to sharded arrays; for PyTorch, return torch tensors

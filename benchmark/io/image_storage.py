@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from io import BytesIO
+from math import prod
 import operator
 
-import h5py
-
-import hdf5plugin  # Register recording filters at the data I/O boundary.
 import numpy as np
 
 RGB_FORMAT = 'tacmind.rgb.lossless-h264'
@@ -17,18 +16,18 @@ RGB_BLOCK_FRAMES = 128
 # Keep every RGB byte while avoiding the long searches in x264's veryslow
 # preset. The preset changes compression cost/size, not lossless pixel values.
 RGB_PRESET = 'medium'
-RGB_STORAGE = dict(
-    format=RGB_FORMAT, encoder='libx264rgb', crf=0, pixel_format='rgb24',
-    lossless=True, preset=RGB_PRESET, block_frames=RGB_BLOCK_FRAMES,
-    keyframe_interval=RGB_BLOCK_FRAMES,
-)
 
 
 def rgb_storage(crf=0):
     """Describe the actual image encoding without changing observation geometry."""
-    return dict(RGB_STORAGE, format=RGB_COMPACT_FORMAT if crf else RGB_FORMAT,
-                crf=crf, lossless=crf == 0,
-                preset='veryslow' if crf else RGB_PRESET)
+    return dict(
+        format=RGB_COMPACT_FORMAT if crf else RGB_FORMAT, encoder='libx264rgb', crf=crf, pixel_format='rgb24',
+        lossless=crf == 0, preset='veryslow' if crf else RGB_PRESET,
+        block_frames=RGB_BLOCK_FRAMES, keyframe_interval=RGB_BLOCK_FRAMES,
+    )
+
+
+RGB_STORAGE = rgb_storage()
 
 
 def _encode(frames, crf=0):
@@ -44,10 +43,8 @@ def _encode(frames, crf=0):
         for index, image in enumerate(frames):
             frame = av.VideoFrame.from_ndarray(image, format='rgb24')
             frame.pts, frame.time_base = index, Fraction(1, 20)
-            for packet in stream.encode(frame):
-                output.mux(packet)
-        for packet in stream.encode():
-            output.mux(packet)
+            output.mux(stream.encode(frame))
+        output.mux(stream.encode())
     return buffer.getvalue()
 
 
@@ -56,8 +53,8 @@ def _decode(encoded):
 
     with av.open(BytesIO(encoded), 'r', format='h264') as container:
         container.streams.video[0].thread_count = 2
-        return b''.join(frame.to_ndarray(format='rgb24').tobytes()
-                        for frame in container.decode(video=0))
+        return np.stack([frame.to_ndarray(format='rgb24')
+                         for frame in container.decode(video=0)])
 
 
 class RGBWriter:
@@ -81,11 +78,6 @@ class RGBWriter:
         )
         self.buffer = np.empty((RGB_BLOCK_FRAMES, *shape), np.uint8)
         self.count = self.used = 0
-        self.dtype = np.dtype(np.uint8)
-
-    @property
-    def shape(self):
-        return (self.count, *self.buffer.shape[1:])
 
     def append(self, frames):
         frames = np.asarray(frames)
@@ -112,19 +104,17 @@ class RGBWriter:
         self.used = 0
 
 
-class _RGBSequence:
-    """Array-style reads with one decoded block cached per camera."""
+class RGBSequence:
+    """Frame indices and slices with one decoded block cached per camera."""
 
     dtype = np.dtype(np.uint8)
-    chunks = None
 
     def __init__(self, group):
-        shape = tuple(group.attrs['frame_shape'])
+        shape = tuple(map(int, group.attrs['frame_shape']))
         count = int(group.attrs['num_frames'])
         self.shape = (count, *shape)
         self.group = group
         self.index = group['index'][:]
-        self.crf = group.attrs.get('crf', 0)
         self._cached_block = self._cached_frames = None
 
     def __len__(self):
@@ -134,20 +124,11 @@ class _RGBSequence:
         if block != self._cached_block:
             _, count, offset, size = map(int, self.index[block])
             encoded = self.group['encoded'][offset:offset + size].tobytes()
-            raw = _decode(encoded)
-            self._cached_frames = np.frombuffer(raw, np.uint8).reshape(count, *self.shape[1:])
+            self._cached_frames = _decode(encoded).reshape(count, *self.shape[1:])
             self._cached_block = block
         return self._cached_frames
 
     def __getitem__(self, selection):
-        spatial = ()
-        if isinstance(selection, tuple):
-            if not selection:
-                selection = slice(None)
-            else:
-                selection, *spatial = selection
-        if selection is Ellipsis:
-            selection = slice(None)
         scalar = not isinstance(selection, slice)
         if scalar:
             index = operator.index(selection)
@@ -162,9 +143,19 @@ class _RGBSequence:
         for row, index in enumerate(indices):
             block = int(np.searchsorted(self.index[:, 0], index, side='right') - 1)
             result[row] = self._block(block)[index - int(self.index[block, 0])]
-        return result[(0 if scalar else slice(None), *spatial)]
+        return result[0] if scalar else result
 
 
-def rgb_sequence(node):
-    """Read a numeric HDF5 array or a block-encoded RGB sequence."""
-    return _RGBSequence(node) if isinstance(node, h5py.Group) else node
+def iter_rgb_batches(cameras, start, stop):
+    """Yield matching slices for all cameras, up to eight frames or 16 MiB per view."""
+    for name, images in cameras.items():
+        if len(images) < stop:
+            raise ValueError(f"Camera {name} frame count is {len(images)}, expected at least {stop}")
+    frame_sizes = (prod(images.shape[1:]) * images.dtype.itemsize for images in cameras.values())
+    largest_frame = max(frame_sizes, default=1)
+    batch_size = max(1, min(8, (16 * 1024**2) // largest_frame))
+    with ThreadPoolExecutor(max_workers=len(cameras) or 1) as pool:
+        for first in range(start, stop, batch_size):
+            window = slice(first, min(first + batch_size, stop))
+            images = pool.map(operator.itemgetter(window), cameras.values())
+            yield window, dict(zip(cameras, images, strict=True))

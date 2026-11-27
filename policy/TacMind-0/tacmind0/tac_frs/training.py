@@ -9,6 +9,7 @@ import shutil
 import time
 import tempfile
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,7 @@ import torch.distributed as dist
 from transformers import AutoProcessor
 
 from tacmind0.constants.robot import ActionMode
-from tacmind0.data.episodes import read_episode_rows, split_episodes
+from tacmind0.data.episodes import read_episode_rows
 from tacmind0.data.normalize import load_norm_stats_file
 from tacmind0.data.transforms import LoadImages, PixelTransform
 from tacmind0.policy.checkpoints import strict_policy_load
@@ -27,10 +28,11 @@ from tacmind0.runtime.checkpointing import staged_checkpoint
 from tacmind0.runtime.distributed import average_gradients
 from tacmind0.tactile.lewm.losses import SIGReg
 from tacmind0.tactile.preprocessing import MarkerHistory, prepare_frame_pair
+from tacmind0.tactile.tactile_sequence import TactileSequenceStreamState
 
 
 from .model import TacFRS, masked_mse
-from .random_state import capture_rng, preserve_rng, restore_rng
+from .random_state import capture_rng, restore_rng
 
 
 def initialize(policy_path, world_path, device):
@@ -69,38 +71,38 @@ def initialize(policy_path, world_path, device):
     return policy, model
 
 
-def _stack_stream_states(states):
+def _stack_stream_states(
+    states: list[TactileSequenceStreamState],
+) -> TactileSequenceStreamState:
     first = states[0]
-    values = dict(
+    for name in ("next_time", "history_size", "patches_per_slot"):
+        expected = getattr(first, name)
+        if any(getattr(state, name) != expected for state in states[1:]):
+            raise ValueError(f"stream state {name} is not aligned")
+    return replace(
+        first,
         patch_keys=[
-            torch.cat([state.patch_keys[i] for state in states], dim=0)
-            for i in range(len(first.patch_keys))
+            torch.cat(keys, dim=0)
+            for keys in zip(*(state.patch_keys for state in states), strict=True)
         ],
         patch_values=[
-            torch.cat([state.patch_values[i] for state in states], dim=0)
-            for i in range(len(first.patch_values))
+            torch.cat(values, dim=0)
+            for values in zip(*(state.patch_values for state in states), strict=True)
         ],
         cls_state=torch.cat([state.cls_state for state in states], dim=0),
     )
-    for name in ("next_slot", "next_time", "history_size", "patches_per_slot"):
-        if hasattr(first, name):
-            expected = getattr(first, name)
-            if any(getattr(state, name) != expected for state in states):
-                raise ValueError(f"stream state {name} is not aligned")
-            values[name] = expected
-    return type(first)(**values)
 
 
-def _split_stream_state(state, index):
-    values = dict(
-        patch_keys=[value[index : index + 1] for value in state.patch_keys],
-        patch_values=[value[index : index + 1] for value in state.patch_values],
-        cls_state=state.cls_state[index : index + 1],
+def _split_stream_state(
+    state: TactileSequenceStreamState, index: int
+) -> TactileSequenceStreamState:
+    row = slice(index, index + 1)
+    return replace(
+        state,
+        patch_keys=[key[row] for key in state.patch_keys],
+        patch_values=[value[row] for value in state.patch_values],
+        cls_state=state.cls_state[row],
     )
-    for name in ("next_slot", "next_time", "history_size", "patches_per_slot"):
-        if hasattr(state, name):
-            values[name] = getattr(state, name)
-    return type(state)(**values)
 
 
 class _SequentialVideo:
@@ -251,9 +253,7 @@ class EpisodeFeatures:
                     cls, state = encoder.stream_init(batch)
                 else:
                     state = _stack_stream_states(phases[: len(pixels)])
-                    cls, state = encoder.stream_step(
-                        batch, state, corrected_window=True
-                    )
+                    cls, state = encoder.stream_step(batch, state)
                 projected = self.model.projector(cls.float()).detach().cpu()
                 if values is None:
                     values = projected.new_empty((len(rows), 1, projected.shape[-1]))
@@ -346,7 +346,7 @@ def augmentation_contract(policy):
     return dict(value)
 
 
-def make_data(policy, policy_path, processor, args, *, training=False):
+def make_data(policy, policy_path, processor, args):
     contract = policy.config.tactile_config
     augmentation = augmentation_contract(policy)
     config = TacMind0DataConfig(
@@ -358,8 +358,8 @@ def make_data(policy, policy_path, processor, args, *, training=False):
         image_prompts=contract["image_prompts"],
         add_state=contract["add_state"],
         n_bins=contract["n_bins"],
-        agentview_augmentation=augmentation["agentview"] if training else "none",
-        wrist_augmentation=augmentation["wrist"] if training else "none",
+        agentview_augmentation=augmentation["agentview"],
+        wrist_augmentation=augmentation["wrist"],
         augmentation_probability=augmentation["probability"],
     )
     return config.build_dataset(processor, policy.config.chunk_size)
@@ -368,11 +368,10 @@ def make_data(policy, policy_path, processor, args, *, training=False):
 def seeded_sample(dataset, index, seed):
     # Albumentations owns RNGs independent of numpy/torch; seed each sample/view
     # explicitly so cache warm-up and checkpoint reconstruction cannot alter it.
-    if seed is not None:
-        for transform in dataset.transforms.transforms:
-            if isinstance(transform, PixelTransform):
-                for view, pipeline in enumerate(transform.image_pipelines):
-                    pipeline.compose.set_random_seed((seed + view) % (2**32))
+    for transform in dataset.transforms.transforms:
+        if isinstance(transform, PixelTransform):
+            for view, pipeline in enumerate(transform.image_pipelines):
+                pipeline.compose.set_random_seed((seed + view) % (2**32))
     return dataset[index]
 
 
@@ -410,13 +409,13 @@ def sample_batches(indices, *, steps, start, batch_size, seed, rank):
         ]
 
 
-def prepared_loader(dataset, collator, indices, args, *, start, rank):
+def prepared_loader(dataset, collator, args, *, start, rank):
     workers = args.num_workers
     kwargs = dict(
         num_workers=workers,
         pin_memory=torch.cuda.is_available(),
         batch_sampler=sample_batches(
-            indices,
+            range(len(dataset)),
             steps=args.steps,
             start=start,
             batch_size=args.batch_size,
@@ -437,28 +436,15 @@ def prepared_loader(dataset, collator, indices, args, *, start, rank):
 
 def make_batch(
     dataset,
-    collator,
     indices,
     features,
     model,
     device,
     horizon,
     *,
-    augmentation_seed=None,
-    prepared=None,
+    prepared,
 ):
-    samples = (
-        [
-            seeded_sample(
-                dataset, i, None if augmentation_seed is None else augmentation_seed + 2 * b
-            )
-            for b, i in enumerate(indices)
-        ]
-        if prepared is None
-        else None
-    )
-    cpu_batch = collator(samples) if prepared is None else prepared
-    batch = {k: v.to(device, non_blocking=True) for k, v in cpu_batch.items()}
+    batch = {k: v.to(device, non_blocking=True) for k, v in prepared.items()}
     states, latent, actions, targets, valid = [], [], [], [], []
     for index in indices:
         file_id, t = dataset.sample_index[index]
@@ -532,10 +518,10 @@ def run(args, *, checkpoint_callback=None):
         print(json.dumps({"runtime": {"action_attention_backend": action_backend}}), flush=True)
     torch.manual_seed(args.seed + rank)
     processor = AutoProcessor.from_pretrained(source, local_files_only=True)
-    train, val = split_episodes(args.jsonl_dir, 0.1, args.seed)
+    dataset, collator = make_data(policy, source, processor, args)
+    train = list(dataset.id_to_jsonl.values())
     manifest = dict(
         train_episodes=train,
-        validation_episodes=val,
         image_root=str(args.image_dir.resolve()),
         batch_size=args.batch_size,
         diffusion_steps=args.diffusion_steps,
@@ -562,15 +548,8 @@ def run(args, *, checkpoint_callback=None):
             restore_rng(state, device)
         elif rank < len(rank_rngs):
             restore_rng(rank_rngs[rank], device)
-    dataset, collator = make_data(policy, source, processor, args, training=True)
-    validation_dataset, validation_collator = make_data(policy, source, processor, args)
-    train_indices = [
-        i for i, (f, _) in enumerate(dataset.sample_index) if dataset.id_to_jsonl[f] in train
-    ]
-    val_indices = [
-        i for i, (f, _) in enumerate(dataset.sample_index) if dataset.id_to_jsonl[f] in val
-    ]
     if rank == 0:
+        print(f"Training on {len(train)} episodes ({len(dataset)} frames)", flush=True)
         args.output_dir.mkdir(parents=True)
     if distributed:
         dist.barrier(device_ids=[local_rank])
@@ -585,11 +564,11 @@ def run(args, *, checkpoint_callback=None):
     if args.precompute_tactile_cache:
         if rank == 0:
             print(
-                f"precomputing tactile latents for {len(train) + len(val)} episodes",
+                f"precomputing tactile latents for {len(train)} episodes",
                 flush=True,
             )
         features.precompute(
-            train + val,
+            train,
             rank=rank,
             world_size=dist.get_world_size() if distributed else 1,
         )
@@ -607,7 +586,7 @@ def run(args, *, checkpoint_callback=None):
         dist.all_gather_object(states, state)
         return states
 
-    loader = iter(prepared_loader(dataset, collator, train_indices, args, start=start, rank=rank))
+    loader = iter(prepared_loader(dataset, collator, args, start=start, rank=rank))
     records = []
 
     for step in range(start + 1, start + args.steps + 1):
@@ -615,7 +594,6 @@ def run(args, *, checkpoint_callback=None):
         indices, prepared = next(loader)
         batch, states, latent, actions, targets, valid = make_batch(
             dataset,
-            collator,
             indices,
             features,
             model,
@@ -682,21 +660,7 @@ def run(args, *, checkpoint_callback=None):
                     checkpoint_callback(args.output_dir / f"checkpoint-{step}")
             if distributed:
                 dist.barrier(device_ids=[local_rank])
-    if distributed:
-        dist.barrier(device_ids=[local_rank])
-    with preserve_rng(device), torch.no_grad():
-        batch, states, latent, actions, targets, valid = make_batch(
-            validation_dataset,
-            validation_collator,
-            val_indices[: args.batch_size],
-            features,
-            model,
-            device,
-            policy.config.chunk_size,
-        )
-        validation, validation_mse, validation_sigreg = world_loss(
-            model, latent, actions, targets, valid, regularizer, args.sigreg_weight
-        )
+    del loader
     rank_rngs = collect_rank_rngs()
     if rank == 0:
         checkpoint = args.output_dir / f"checkpoint-{start + args.steps}"
@@ -721,9 +685,7 @@ def run(args, *, checkpoint_callback=None):
             save_every=args.save_every,
         ),
         training=records,
-        validation_world_loss=float(validation),
-        validation_future_latent_mse=float(validation_mse),
-        validation_sigreg=float(validation_sigreg),
+        training_episode_count=len(train),
         peak_cuda_bytes=torch.cuda.max_memory_allocated(device) if device.type == "cuda" else 0,
     )
     if rank == 0:

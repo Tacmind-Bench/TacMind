@@ -8,7 +8,6 @@ output_model_name: lewm
 subdir: ${hydra:job.id}
 
 num_workers: 6
-train_split: 0.9
 seed: 3072
 img_size: 224
 
@@ -51,5 +50,4 @@ loss:
 wandb:
   enabled: false
   config:
-    entity: shijiaxinzzzqyh
     project: LeWorldModel

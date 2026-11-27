@@ -3,8 +3,6 @@
 - data.dataset.name=/path/to/lerobot
 - data.dataset.num_steps=2
 - data.dataset.frameskip=1
-- data.dataset.current_vision_only=true
-- data.dataset.keys_to_load=[pixels,vision,action,source_id,has_action,has_vision]
 - trainer.max_epochs=20
 - trainer.devices=3
 - trainer.accelerator=gpu
@@ -64,4 +62,3 @@
 - +history_size=1
 - +num_preds=1
 - +embed_dim=384
-- +source_mix_weights=[1,0,0,0.5,0.5,0.5]

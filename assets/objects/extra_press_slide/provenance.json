@@ -2,7 +2,6 @@
   "asset": "extra_press_slide",
   "sources": {
     "pa12_material_datasheet": {
-      "relative_path": "objects/extra_gear_transmission/pa12_material_source.pdf",
       "url": "https://www.tth.com/hubfs/Website/PDFs/HP%20Material%20Data%20Sheets/HP%20PA%2012%20Material%20Data%20Sheet.pdf?hsLang=en",
       "usage": "HP typical solid-part density 1010 kg/m3, ASTM D792; engineering material selection, not hardware calibration."
     }

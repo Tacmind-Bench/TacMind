@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from benchmark.catalog import ASSETS
+from benchmark.tasks.extra.scene_assets import configure_after_spawn
 
 COLLISIONS = ASSETS / "scenes/coffee/collisions.usda"
 
@@ -31,30 +32,23 @@ def _complete_floor(root, first_name):
 
     stage = root.GetStage()
     source = root.GetChild(first_name)
-    if not source or not source.IsA(UsdGeom.Cube):
-        raise ValueError("Expected procedural box: " + first_name)
     for angle in (90., 135.):
         path = root.GetPath().AppendChild("collision_floor_complement_" + str(int(angle)))
-        if stage.GetPrimAtPath(path):
-            raise ValueError("Collider already present: " + str(path))
         shape = UsdGeom.Cube.Define(stage, path)
         _copy_properties(source, shape.GetPrim())
         shape.GetPrim().GetAttribute("xformOp:rotateZ").Set(angle)
 
 
-def _configure_collisions(root, source, first_name):
+def _configure_collisions(root, collision_stage, name, first_name):
     """Use the asset's handle hulls and mass tensor with the spawner's contact settings."""
     from pxr import UsdGeom, UsdPhysics
 
     _complete_floor(root, first_name)
+    source = collision_stage.GetDefaultPrim().GetChild(name)
     stage = root.GetStage()
+    wall = root.GetChild("wall_0")
     for part in source.GetChildren():
-        wall = root.GetChild("wall_0")
-        if not wall or not part.IsA(UsdGeom.Mesh):
-            raise ValueError("Expected cup wall and handle collision mesh")
         path = root.GetPath().AppendChild(part.GetName())
-        if stage.GetPrimAtPath(path):
-            raise ValueError("Collider already present: " + str(path))
         mesh = UsdGeom.Mesh.Define(stage, path)
         _copy_properties(wall, mesh.GetPrim(),
                          omit=("size", "xformOpOrder", "xformOp:translate", "xformOp:rotateZ", "xformOp:scale"))
@@ -75,25 +69,10 @@ def _configure_collisions(root, source, first_name):
 
 def configure_assets(assets, task):
     """Complete coffee object collisions without changing upstream spawners."""
-    import functools
-
     if task["source"]["scene"] != "coffee":
-        return assets
+        return
     from pxr import Usd
 
     data = Usd.Stage.Open(str(COLLISIONS))
     for name, first_name in (("cup", "bottom_0"), ("tray", "col_dish_0"), ("pod", "core_0")):
-        if name not in assets or not data.GetDefaultPrim().GetChild(name):
-            raise ValueError("Missing coffee collision asset: " + name)
-        cfg = assets[name].spawn
-        original = cfg.func
-
-        @functools.wraps(original)
-        def spawn(prim_path, spawn_cfg, translation=None, orientation=None, *,
-                  _original=original, _data=data, _name=name, _first_name=first_name, **kwargs):
-            root = _original(prim_path, spawn_cfg, translation=translation, orientation=orientation, **kwargs)
-            _configure_collisions(root, _data.GetDefaultPrim().GetChild(_name), _first_name)
-            return root
-
-        cfg.func = spawn
-    return assets
+        configure_after_spawn(assets[name].spawn, _configure_collisions, data, name, first_name)

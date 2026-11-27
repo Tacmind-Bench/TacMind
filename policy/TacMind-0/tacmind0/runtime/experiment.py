@@ -3,14 +3,16 @@
 import os
 import pathlib
 import sys
-import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Literal
 
-from flask import Flask
+import torch
+from accelerate.state import PartialState
 from loguru import logger
+from torch import distributed as dist
 from transformers import AutoProcessor
+from transformers.trainer_utils import get_last_checkpoint
 
 from tacmind0.constants.robot import ActionMode
 from tacmind0.runtime.trainer import PolicyTrainer, safe_save_model_for_hf_trainer
@@ -34,22 +36,35 @@ class BaseExperiment:
         logger.remove()
         logger.add(sys.stdout, level=self.logger_level)
 
-    def _ensure_norm_stats(self) -> None:
-        norm_stats_path = self.data_config.norm_stats_path(self.model_config.chunk_size)
-        if norm_stats_path.exists():
-            logger.info(f"Using norm stats from {norm_stats_path}")
-            return
+    def _ensure_norm_stats(self, num_workers: int) -> None:
+        horizon = self.model_config.chunk_size
+        path = self.data_config.norm_stats_path(horizon)
+        initialized = dist.is_initialized()
+        distributed = initialized or int(os.environ.get("WORLD_SIZE", "1")) > 1
+        if distributed and not initialized:
+            PartialState(cpu=not torch.cuda.is_available())
 
-        if self.local_rank == 0:
-            self.data_config.compute_norm_stats(
-                action_horizon=self.model_config.chunk_size
-            )
-        else:
-            while not norm_stats_path.exists():
-                time.sleep(5)
-        assert norm_stats_path.exists()
+        error = None
+        if not distributed or dist.get_rank() == 0:
+            try:
+                if path.is_file():
+                    logger.info(f"Using norm stats from {path}")
+                else:
+                    self.data_config.compute_norm_stats(horizon, num_workers=num_workers)
+            except Exception as exc:
+                error = exc
 
-    def _initialize_train(self):
+        status = [None if error is None else f"{type(error).__name__}: {error}"]
+        if distributed:
+            dist.broadcast_object_list(status, src=0)
+        if error is not None:
+            raise error
+        if status[0] is not None:
+            raise RuntimeError(f"Normalization failed on rank 0: {status[0]}")
+        if not path.is_file():
+            raise FileNotFoundError(f"Normalization statistics are missing: {path}")
+
+    def _initialize_train(self, *, resume_from_checkpoint, normalization_workers):
         self.local_rank = int(os.environ.get("LOCAL_RANK", 0))
 
         logger.info(f"Local rank: {self.local_rank}")
@@ -57,7 +72,7 @@ class BaseExperiment:
             logger.remove()
             logger.add(lambda msg: None)
 
-        self._ensure_norm_stats()
+        self._ensure_norm_stats(normalization_workers)
 
         model = self.model_config.build_model()
         self.model = model
@@ -77,6 +92,7 @@ class BaseExperiment:
             processor=processor,
             action_horizon=self.model_config.chunk_size,
             tokenizer_max_length=self.trainer_config.model_max_length,
+            pad_to_multiple_of=self.trainer_config.pad_to_multiple_of,
         )
 
         trainer_kwargs = {
@@ -89,13 +105,22 @@ class BaseExperiment:
         trainer = PolicyTrainer(**trainer_kwargs)
         self.trainer = trainer
 
-    def train(self):
-        self._initialize_train()
+    def train(self, *, callbacks=(), resume_from_checkpoint=True, normalization_workers=32):
+        if isinstance(resume_from_checkpoint, bool):
+            output = pathlib.Path(self.trainer_config.output_dir)
+            resume_from_checkpoint = (
+                get_last_checkpoint(str(output))
+                if resume_from_checkpoint and output.is_dir()
+                else None
+            )
+        self._initialize_train(
+            resume_from_checkpoint=resume_from_checkpoint,
+            normalization_workers=normalization_workers,
+        )
+        for callback in callbacks:
+            self.trainer.add_callback(callback)
 
-        if list(pathlib.Path(self.trainer_config.output_dir).glob("checkpoint-*")):
-            self.trainer.train(resume_from_checkpoint=True)
-        else:
-            self.trainer.train()
+        self.trainer.train(resume_from_checkpoint=resume_from_checkpoint)
 
         self.trainer.save_state()
         self.model.config.use_cache = True
@@ -110,23 +135,12 @@ class BaseExperiment:
 
     def _initialize_inference_runtime(self) -> None:
         """Build the model and transforms shared by inference entry points."""
-        logger.info(f"Loading model from {self.model_config.model_name_or_path}")
+        checkpoint = pathlib.Path(self.model_config.model_name_or_path)
+        norm_stats_path = checkpoint / "norm_stats.json"
+        if not norm_stats_path.is_file():
+            raise FileNotFoundError(f"TacMind-0 inference requires checkpoint statistics at {norm_stats_path}")
+        logger.info(f"Loading model and normalization stats from {checkpoint}")
         model = self.model_config.build_model()
-        ckpt_norm_stats_path = (
-            pathlib.Path(self.model_config.model_name_or_path) / "norm_stats.json"
-        )
-        norm_stats_path = (
-            ckpt_norm_stats_path
-            if ckpt_norm_stats_path.exists()
-            else self.data_config.norm_stats_path(self.model_config.chunk_size)
-        )
-        if ckpt_norm_stats_path.exists():
-            logger.info(f"Using normalization stats from checkpoint: {norm_stats_path}")
-        else:
-            logger.warning(
-                "Normalization stats not found in checkpoint at "
-                f"{ckpt_norm_stats_path}; falling back to {norm_stats_path}"
-            )
         metadata = self.data_config.dataset_metadata()
         default_robot_type = metadata.get("robot_type")
         if isinstance(default_robot_type, Enum):
@@ -141,27 +155,4 @@ class BaseExperiment:
             model_max_length=self.trainer_config.model_max_length,
             use_absolute_action=(self.data_config.action_mode == ActionMode.RELATIVE),
             add_state=self.data_config.add_state,
-        )
-
-    def inference(self) -> None:
-        self._initialize_inference_runtime()
-        app = Flask(__name__)
-        app.add_url_rule(
-            "/v1/infer",
-            "v1_infer",
-            self.inference_config._infer,
-            methods=["POST"],
-        )
-        if hasattr(self.inference_config, "_release_tac_frs"):
-            app.add_url_rule(
-                "/v1/tac_frs/release",
-                "tac_frs_release",
-                self.inference_config._release_tac_frs,
-                methods=["POST"],
-            )
-        app.run(
-            host="0.0.0.0",
-            port=self.inference_config.port,
-            debug=False,
-            threaded=False,
         )

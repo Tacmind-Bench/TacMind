@@ -6,93 +6,100 @@ ExtraEnvironment only after AppLauncher(enable_cameras=True).
 
 from __future__ import annotations
 
-
 from copy import deepcopy
 import math
 import random
 
+from benchmark.catalog import is_extra_scene
+from benchmark.tasks.extra.contact import CONTACT_KINDS
+from benchmark.tasks.extra.cutting import CuttingRuntime, cutting_goal
+from benchmark.tasks.extra.progress import advance_sample
+from benchmark.tasks.extra.registry import IMPLEMENTATIONS
 
-def sample_extra_reset(task, seed, *, reachable=None, max_attempts=32):
+
+def sample_extra_reset(task, seed, *, reachable=None):
     """Sample one common SE(2) transform, preserving every assembly offset."""
-    if type(seed) is not int or not 0 <= seed < 2**32:
-        raise ValueError("Extra seed must be an integer in [0, 2**32)")
-    if type(max_attempts) is not int or max_attempts < 1:
-        raise ValueError("max_attempts must be positive")
+    from scipy.spatial.transform import Rotation
+    from benchmark.tasks.extra.visuals import layout_frame_report, required_reset_range_report
+
+    full_range = required_reset_range_report(task)
+    if full_range is not None and not full_range["passed"]:
+        raise ValueError(f"Extra task {task['task_id']} reset range fails AgentView framing: {full_range}")
     rng = random.Random(seed)
     contract = task["reset_contract"]
+    max_attempts = contract["max_attempts"]
     widths = contract["xy_jitter_m"]
     yaw_width = contract["yaw_jitter_rad"]
-    if len(widths) != 2 or any(not math.isfinite(x) or x < 0 for x in (*widths, yaw_width)):
-        raise ValueError("Extra reset jitter must be finite and nonnegative")
-    anchor = contract.get("anchor_m", task["objects"][task["obj_of_interest"][0]]["initial_position"])
+    anchor = contract["anchor_m"]
     for _ in range(max_attempts):
         dx, dy = (rng.uniform(-x, x) for x in widths)
         yaw = rng.uniform(-yaw_width, yaw_width)
-        c, s = math.cos(yaw), math.sin(yaw)
+        layout = Rotation.from_euler("z", yaw)
         poses = {}
         for name, spec in task["objects"].items():
-            x, y, z = spec["initial_position"]
-            theta = spec.get("initial_yaw_rad", 0.0) + yaw
-            q = [math.cos(theta/2), 0.0, 0.0, math.sin(theta/2)]
-            if "initial_quat" in spec:
-                qw, qx, qy, qz = spec["initial_quat"]
-                c0, s0 = math.cos(yaw/2), math.sin(yaw/2)
-                q = [c0*qw-s0*qz, c0*qx-s0*qy, c0*qy+s0*qx, c0*qz+s0*qw]
-            joints = dict(spec.get("joint_defaults", {}))
-            for joint, bounds in spec.get("joint_position_ranges", {}).items():
-                if len(bounds) != 2 or any(not math.isfinite(v) for v in bounds) or bounds[0] > bounds[1]:
-                    raise ValueError(f"Invalid Extra joint reset range: {joint}")
+            joints = dict(spec["joint_defaults"])
+            for joint, bounds in spec["joint_position_ranges"].items():
                 joints[joint] = rng.uniform(*bounds)
-            poses[name] = {"position": [anchor[0]+dx+c*(x-anchor[0])-s*(y-anchor[1]),
-                                         anchor[1]+dy+s*(x-anchor[0])+c*(y-anchor[1]), z],
-                           "quaternion_wxyz": q, "joint_positions": joints}
-            if spec.get("reset_frame") == "robot_hand":
-                poses[name] = {"position": list(spec["initial_position"]),
-                               "quaternion_wxyz": list(spec["initial_quat"]), "joint_positions": joints}
+            if spec["reset_frame"] == "robot_hand":
+                position = list(spec["initial_position"])
+                quaternion = list(spec["initial_quat"])
+            else:
+                x, y, z = spec["initial_position"]
+                offset = layout.apply([x-anchor[0], y-anchor[1], 0.]).tolist()
+                orientation = layout * Rotation.from_quat(spec["initial_quat"], scalar_first=True)
+                position = [anchor[0]+dx+offset[0], anchor[1]+dy+offset[1], z]
+                quaternion = orientation.as_quat(scalar_first=True).tolist()
+            poses[name] = {"position": position, "quaternion_wxyz": quaternion,
+                           "joint_positions": joints}
         if task["episode_config"]["task_type"] == "surface_inspection":
             from benchmark.tasks.extra.inspection import sample_slots
             sample_slots(poses, rng)
-        from benchmark.tasks.extra.visuals import layout_frame_report
-        if not layout_frame_report(task, poses)["passed"]:
+        if not layout_frame_report(task, poses, full_range=full_range)["passed"]:
             continue
         if reachable is None or reachable(poses):
             return poses
     raise RuntimeError(f"No reachable Extra layout inside AgentView after {max_attempts} attempts")
 
 
-def extra_success_contract(task, backend="gsmini"):
-    from benchmark.catalog import is_extra_scene
+def extra_success_contract(task):
     if is_extra_scene(task):
         from benchmark.tasks.extra.scenes import extra_scene_success_contract
-        return extra_scene_success_contract(task, backend)
-    if backend != "gsmini":
-        raise ValueError("Extra environments currently support GSmini only")
-    contract = {"format": "tacmind.extra.mechanism-goals", "suite": "tac_extra", "backend": backend,
-            "task_id": task["task_id"], "frame": "reset_mechanism",
-            "pose_window_s": 0.0, "stable_steps": math.ceil(task["success_config"]["stable_duration_s"] / 0.05),
-            "goal": deepcopy(task["goals"][0]), **deepcopy(task["success_config"])}
-    if task["episode_config"]["task_type"] == "slice":
+        return extra_scene_success_contract(task)
+    episode = task["episode_config"]
+    kind = episode["task_type"]
+    goal = cutting_goal(task) if kind == "slice" else deepcopy(task["goals"][0])
+    contract = {"format": "tacmind.extra.mechanism-goals", "suite": "tac_extra", "backend": "gsmini",
+                "task_id": task["task_id"], "frame": "reset_mechanism", "pose_window_s": 0.0,
+                "stable_steps": math.ceil(task["success_config"]["stable_duration_s"] / 0.05),
+                "goal": goal, **deepcopy(task["success_config"])}
+    native_format = None
+    if kind in CONTACT_KINDS:
+        native_format = "contact"
+        if kind == "roll":
+            goal["roll_direction"] = "either"
+    elif kind == "stand":
+        from benchmark.tasks.extra.placement import max_cradle_distance
+        native_format = "standing"
+        goal.update(max_cradle_distance_xy_m=max_cradle_distance(goal), outside_cradle_footprint=True)
+        del goal["placement_offset_local_m"], goal["placement_tolerance_m"]
+    elif kind == "slice":
         contract.update(format="tacmind.extra.cutting-goals", frame="live_food_and_board",
-                        cutting_model=task["episode_config"]["cutting_model"])
-    if task["episode_config"]["task_type"] in {"drawer", "door"}:
+                        cutting_model=episode["cutting_model"])
+    elif kind in {"drawer", "door"}:
         contract["format"] = "tacmind.extra.cabinet-goals"
-    from benchmark.tasks.extra.contact import CONTACT_KINDS
-    if task["episode_config"]["task_type"] in CONTACT_KINDS:
-        contract.update(format="tacmind.extra.contact-goals", sampling="native physics steps",
-                        physics_dt=task["episode_config"]["physics_dt"])
-    if task["episode_config"]["task_type"] in {"stand", "press_slide", "surface_inspection"}:
-        contract.update(format=("tacmind.extra.standing-goals" if task["episode_config"]["task_type"] == "stand"
-                                 else "tacmind.extra.press-slide-goals"), sampling="native physics steps",
-                        physics_dt=task["episode_config"]["physics_dt"])
-    if task["episode_config"]["task_type"] == "surface_inspection":
-        contract["format"] = "tacmind.extra.surface-inspection-goals"
-    if task["episode_config"]["task_type"] in {"wipe_bottle", "wipe_whiteboard"}:
-        contract.update(format="tacmind.extra.wiping-goals", frame="live_surface",
-                        sampling="native physics steps", physics_dt=task["episode_config"]["physics_dt"])
-    if task["episode_config"]["task_type"] == "ram":
-        goal_format = "tacmind.extra.ram-indentation-limited-goals" if "max_gel_indentation_m" in task["goals"][0] else "tacmind.extra.ram-contact-goals"
-        contract.update(format=goal_format, frame="live_socket",
-                        sampling="native physics steps", physics_dt=task["episode_config"]["physics_dt"])
+    elif kind in {"press_slide", "surface_inspection"}:
+        native_format = kind.replace("_", "-")
+    elif kind in {"wipe_bottle", "wipe_whiteboard"}:
+        native_format = "wiping"
+        contract["frame"] = "live_surface"
+    elif kind == "ram":
+        native_format = "ram-indentation-limited"
+        contract["frame"] = "live_socket"
+        goal.pop("rotation_tolerance_rad", None)
+        goal["orientation_check"] = "PCB edge fits the live socket channel and the key fits its notch"
+    if native_format:
+        contract.update(format=f"tacmind.extra.{native_format}-goals", sampling="native physics steps",
+                        physics_dt=episode["physics_dt"])
     return contract
 
 
@@ -105,32 +112,17 @@ class ExtraProgress:
     """Pure, per-episode history; simulator truth is diagnostic input, never an action."""
 
     def __new__(cls, task):
-        if task["episode_config"]["task_type"] in {"wipe_bottle", "wipe_whiteboard"}:
-            from benchmark.tasks.extra.wiping import WipingProgress
-            return WipingProgress(task)
-        if task["episode_config"]["task_type"] == "ram":
-            from benchmark.tasks.extra.assembly import RamProgress
-            return RamProgress(task)
-        if task["episode_config"]["task_type"] == "surface_inspection":
-            from benchmark.tasks.extra.inspection import InspectionProgress
-            return InspectionProgress(task)
-        if task["episode_config"]["task_type"] == "press_slide":
-            from benchmark.tasks.extra.latch import LatchProgress
-            return LatchProgress(task)
-        if task["episode_config"]["task_type"] == "stand":
-            from benchmark.tasks.extra.placement import StandProgress
-            return StandProgress(task)
-        from benchmark.tasks.extra.contact import CONTACT_KINDS, ContactProgress
-        if task["episode_config"]["task_type"] in CONTACT_KINDS:
-            return ContactProgress(task)
+        progress = IMPLEMENTATIONS[task["episode_config"]["task_type"]].load("progress")
+        if progress is not cls:
+            return progress(task)
         return super().__new__(cls)
 
     def __init__(self, task):
-        self.task = task
-        self.goal = task["goals"][0]
         self.kind = task["episode_config"]["task_type"]
+        self.goal = cutting_goal(task) if self.kind == "slice" else task["goals"][0]
         self.config = task["success_config"]
         self.last_sample = None
+        self.samples = 0
         self.contact_seen = False
         self.pressed = False
         self.press_time = self.stable_time = 0.0
@@ -145,24 +137,19 @@ class ExtraProgress:
         self.tool_grasp_lost = False
         self.result = {"success": False, "reason": "no physical interaction observed"}
 
-    def update(self, sample, dt, *, sample_id=None, advanced=True):
-        if not math.isfinite(dt) or dt <= 0:
-            raise ValueError("Extra progress dt must be positive and finite")
-        if not advanced or (sample_id is not None and sample_id == self.last_sample):
+    def update(self, sample, dt, *, sample_id, advanced=True):
+        if not advance_sample(self, sample_id, advanced):
             return dict(self.result)
-        self.last_sample = sample_id
-        for key, value in sample.items():
-            if isinstance(value, (int, float)) and not math.isfinite(value):
-                raise RuntimeError(f"Non-finite Extra state: {key}")
-        contact = sample.get("gel_force_n", 0.0) >= self.config["contact_threshold_n"]
+        contact = sample["gel_force_n"] >= self.config["contact_threshold_n"]
         self.contact_seen |= contact
-        two_pads = all(sample.get(f"{side}_gel_force_n", 0.0) >= self.config["contact_threshold_n"]
-                       for side in ("left", "right"))
-        if self.kind == "pivot" and two_pads and self.grip_reference_xyzw is None:
-            self.grip_reference_xyzw = sample.get("grip_rotation_xyzw")
-        quiet = abs(sample.get("joint_speed", 0.0)) <= self.config["max_joint_speed"]
+        if (self.kind == "pivot" and self.grip_reference_xyzw is None
+                and all(sample[f"{side}_gel_force_n"] >= self.config["contact_threshold_n"]
+                        for side in ("left", "right"))):
+            self.grip_reference_xyzw = sample["grip_rotation_xyzw"]
+        if self.kind in {"drawer", "door", "valve", "button", "switch"}:
+            quiet = abs(sample["joint_speed"]) <= self.config["max_joint_speed"]
         if self.kind in {"drawer", "door"}:
-            self.cabinet_attachment_lost |= not bool(sample.get("cabinet_intact", False))
+            self.cabinet_attachment_lost |= not bool(sample["cabinet_intact"])
         ready = False
         goal = self.goal
         if self.kind == "drawer":
@@ -174,16 +161,16 @@ class ExtraProgress:
         elif self.kind == "button":
             self.press_time = self.press_time+dt if contact and sample["depth_m"] >= goal["press_depth_m"] else 0.0
             self.pressed |= self.press_time + 1e-9 >= goal["press_duration_s"]
-            ready = self.pressed and sample["depth_m"] <= goal["release_depth_m"] and sample.get("robot_force_n", 0.0) < 0.05 and quiet
+            ready = self.pressed and sample["depth_m"] <= goal["release_depth_m"] and sample["robot_force_n"] < 0.05 and quiet
         elif self.kind == "switch":
             self.crossed |= self.contact_seen and sample["joint_position"] > 0.0
-            ready = self.crossed and abs(sample["joint_position"]-goal["target_rad"]) <= goal["tolerance_rad"] and sample.get("robot_force_n", 0.0) < 0.05 and quiet
+            ready = self.crossed and abs(sample["joint_position"]-goal["target_rad"]) <= goal["tolerance_rad"] and sample["robot_force_n"] < 0.05 and quiet
         elif self.kind == "cap":
             ready = (sample["withdrawal_m"] >= goal["minimum_m"] and sample["clearance_m"] >= goal["clearance_m"]
-                     and sample.get("object_speed_m_s", 0.0) < 0.01 and sample.get("holder_force_n", 0.0) < 0.05)
+                     and sample["object_speed_m_s"] < 0.01 and sample["holder_force_n"] < 0.05)
         elif self.kind == "contour":
-            index = int(sample.get("path_bin", -1))
-            on_path = contact and sample.get("cross_track_m", math.inf) <= goal["cross_track_m"]
+            index = int(sample["path_bin"])
+            on_path = contact and sample["cross_track_m"] <= goal["cross_track_m"]
             if self.next_bin or (on_path and index == 0):
                 self.contact_gap = 0.0 if on_path else self.contact_gap+dt
                 # At 20 Hz a continuous contact patch can move across two
@@ -204,34 +191,36 @@ class ExtraProgress:
         elif self.kind == "pivot":
             if self.contact_seen:
                 self.trace_frames += 1
-                supported = sample.get("table_force_n", 0.0) >= 0.05
+                supported = sample["table_force_n"] >= 0.05
                 self.support_frames += int(supported)
                 self.support_gap_s = 0.0 if supported else self.support_gap_s+dt
-                self.lost_support |= self.support_gap_s > goal.get("max_support_gap_s", 0.15)+1e-9
+                self.lost_support |= self.support_gap_s > 0.15+1e-9
             ready = (abs(sample["pivot_rad"]-goal["target_rad"]) <= goal["tolerance_rad"]
                      and sample["relative_rotation_rad"] >= goal["relative_rotation_min_rad"]
                      and not self.lost_support
-                     and sample.get("off_axis_rad", 0.0) <= goal["tolerance_rad"]
-                     and sample.get("table_force_n", 0.0) >= 0.05
+                     and sample["off_axis_rad"] <= goal["tolerance_rad"]
+                     and sample["table_force_n"] >= 0.05
                      and self.support_frames/max(1, self.trace_frames) >= goal["support_fraction"]
-                     and sample.get("object_speed_m_s", 0.0) < 0.01)
+                     and sample["object_speed_m_s"] < 0.01)
         elif self.kind == "slice":
             self.tool_grasp_lost |= not bool(sample["tool_grasped"])
-            separated = (sample["pieces_count"] == goal["target_pieces"] if "target_pieces" in goal
-                         else sample["separation_m"] >= goal["minimum_separation_m"])
+            if "target_pieces" in goal:
+                separated = sample["pieces_count"] == goal["target_pieces"]
+                clear = sample["knife_food_contact_force_n"] < goal["knife_food_contact_threshold_n"]
+            else:
+                separated = sample["separation_m"] >= goal["minimum_separation_m"]
+                clear = sample["knife_clearance_m"] >= goal["knife_clearance_m"]
             ready = (sample["target_plane_released"] and sample["cut_count"] == goal["required_cuts"]
                      and separated
                      and sample["all_pieces_on_board"] and sample["tool_lifted"] and sample["tool_grasped"]
-                     and sample["knife_clearance_m"] >= goal["knife_clearance_m"]
+                     and clear
                      and sample["max_piece_speed_m_s"] <= goal["max_piece_speed_m_s"]
                      and not self.tool_grasp_lost)
-        else:
-            raise ValueError(f"Unknown Extra task type: {self.kind}")
         ready = ready and self.contact_seen
         if self.kind in {"drawer", "door"}:
             ready = ready and not self.cabinet_attachment_lost
         self.stable_time = self.stable_time+dt if ready else 0.0
-        duration = goal.get("release_duration_s", self.config["stable_duration_s"])
+        duration = goal["release_duration_s"] if self.kind == "button" else self.config["stable_duration_s"]
         success = ready and (self.kind == "contour" or self.stable_time+1e-9 >= duration)
         self.result = {"success": success, "contact_seen": self.contact_seen,
                        "stable_duration_s": self.stable_time, "metrics": dict(sample)}
@@ -253,21 +242,13 @@ class ExtraProgress:
 class ExtraSuccessMonitor:
     """Adapter for the shared TaskSuccessMonitor interface."""
 
-    def __new__(cls, env, task, backend="gsmini"):
-        from benchmark.catalog import is_extra_scene
-        if is_extra_scene(task):
-            from benchmark.tasks.extra.scenes import ExtraSceneSuccessMonitor
-            return ExtraSceneSuccessMonitor(env, task, backend)
-        return super().__new__(cls)
-
-    def __init__(self, env, task, backend="gsmini"):
+    def __init__(self, env, task):
         self.env, self.task = env, task
-        self.contract = extra_success_contract(task, backend)
+        self.contract = extra_success_contract(task)
         self.window = None
 
     def update(self, *, advanced=True):
-        from benchmark.tasks.extra.contact import CONTACT_KINDS
-        if self.task["episode_config"]["task_type"] in CONTACT_KINDS or self.task["episode_config"]["task_type"] in {"stand", "press_slide", "surface_inspection", "ram", "wipe_bottle", "wipe_whiteboard"}:
+        if IMPLEMENTATIONS[self.task["episode_config"]["task_type"]].runtime is not None:
             return deepcopy(self.env.progress.result)
         # step() already sampled this control step. Match ExtraProgress's
         # no-advance rule before copying physical tensors back to the CPU.
@@ -279,17 +260,13 @@ class ExtraSuccessMonitor:
 
 def gel_surface_data(env, side):
     """Current surface/shear sample, independent of the native normal-force history."""
-    name = f"gsmini_{side}_surface_contact"
-    return env.scene[name if name in env.scene.keys() else f"gsmini_{side}_contact"].data
+    return env.scene[f"gsmini_{side}_surface_contact"].data
 
 
-def make_extra_env_cfg(task, seed=0, *, device="cuda:0", cameras=True, physics_dt=None):
+def make_extra_env_cfg(task, seed=0, *, device="cuda:0", cameras=True, recorded_contract=None):
     """Reuse GSmini's robot/control/sensors; add rigid objects or articulations."""
-    dt = task["episode_config"]["physics_dt"] if physics_dt is None else physics_dt
-    ratio = task["episode_config"]["control_dt"]/dt if dt and math.isfinite(dt) else 0
-    if ratio < 1 or not math.isclose(ratio, round(ratio), abs_tol=1e-8):
-        raise ValueError("Extra physics_dt must be positive, finite and divide control_dt")
-    import isaaclab.envs  # initialize envs before importing manager classes
+    dt = task["episode_config"]["physics_dt"]
+    import isaaclab.envs  # noqa: F401 -- initialize envs before importing manager classes.
     import isaaclab.sim as sim_utils
     from isaaclab.assets import AssetBaseCfg, ArticulationCfg, RigidObjectCfg
     from isaaclab.actuators import IdealPDActuator, IdealPDActuatorCfg, ImplicitActuatorCfg
@@ -304,7 +281,7 @@ def make_extra_env_cfg(task, seed=0, *, device="cuda:0", cameras=True, physics_d
     from benchmark.scene.visuals import configure_task_lighting
 
     cfg = FrankaGsminiLiftEnvCfg()
-    _configure_expert_env_cfg(cfg, seed)
+    _configure_expert_env_cfg(cfg, seed, task)
     cfg.sim.device = device
     cfg.sim.dt = dt
     cfg.decimation = round(task["episode_config"]["control_dt"] / cfg.sim.dt)
@@ -365,7 +342,7 @@ def make_extra_env_cfg(task, seed=0, *, device="cuda:0", cameras=True, physics_d
             spawn.rigid_props = sim_utils.RigidBodyPropertiesCfg(
                 solver_position_iteration_count=64, solver_velocity_iteration_count=4,
                 max_depenetration_velocity=0.3, linear_damping=0.1, angular_damping=0.1)
-            if task["episode_config"].get("shared_scene") and name in task["episode_config"]["food_names"]:
+            if task["episode_config"]["shared_scene"] and name in task["episode_config"]["food_names"]:
                 spawn.rigid_props.solver_velocity_iteration_count = 1
                 if task["episode_config"]["original_task_type"] == "dice":
                     spawn.rigid_props.linear_damping = .3
@@ -377,7 +354,7 @@ def make_extra_env_cfg(task, seed=0, *, device="cuda:0", cameras=True, physics_d
                     joint_names_expr=["toggle"], stiffness=0.0, damping=0.0,
                     effort_limit=1.0, effort_limit_sim=1.0)
             else:
-                for joint, passive in spec.get("passive_actuators", {}).items():
+                for joint, passive in spec["passive_actuators"].items():
                     actuators[joint] = ImplicitActuatorCfg(joint_names_expr=[joint],
                         stiffness=passive["stiffness"], damping=passive["damping"], effort_limit_sim=100.0)
             asset_cfg = ArticulationCfg(prim_path=f"{{ENV_REGEX_NS}}/{name}", spawn=spawn,
@@ -387,6 +364,14 @@ def make_extra_env_cfg(task, seed=0, *, device="cuda:0", cameras=True, physics_d
             asset_cfg = RigidObjectCfg(prim_path=f"{{ENV_REGEX_NS}}/{name}", spawn=spawn,
                 init_state=RigidObjectCfg.InitialStateCfg(pos=pose["position"], rot=pose["quaternion_wxyz"]))
         setattr(cfg.scene, name, asset_cfg)
+    implementation = IMPLEMENTATIONS[task["episode_config"]["task_type"]]
+    configure_rgb_cameras(cfg.scene, suite="tac_extra")
+    if implementation.runtime is not None:
+        cfg.scene.wristview.width = cfg.scene.agentview.width
+        cfg.scene.wristview.height = cfg.scene.agentview.height
+    if recorded_contract is not None:
+        from benchmark.contracts import configure_recorded_environment
+        configure_recorded_environment(cfg, recorded_contract)
     filters = [f"{{ENV_REGEX_NS}}/{name}/{body}"
                for name, spec in task["objects"].items() for body in spec["contact_bodies"]]
     configure_contact_sensors(cfg, filters)
@@ -419,25 +404,14 @@ def make_extra_env_cfg(task, seed=0, *, device="cuda:0", cameras=True, physics_d
             contact.track_contact_points = True
             contact.track_friction_forces = True
             contact.max_contact_data_count_per_prim = 64
-    from benchmark.tasks.extra.contact_runtime import CONTACT_KINDS, configure_contact_sensors as configure_task_contacts
-    native_contacts = task["episode_config"]["task_type"] in CONTACT_KINDS or task["episode_config"]["task_type"] in {"stand", "press_slide", "surface_inspection", "ram", "wipe_bottle", "wipe_whiteboard"}
-    if native_contacts:
+    from benchmark.tasks.extra.contact_runtime import configure_contact_sensors as configure_task_contacts
+    if implementation.runtime is not None:
         # Temporal DLAA retains the previous seeded pose across GPU resets.
         # FXAA refreshes the four camera streams without stepping physics.
         cfg.sim.render.antialiasing_mode = "FXAA"
         configure_task_contacts(cfg, task)
-        if task["episode_config"]["task_type"] in {"wipe_bottle", "wipe_whiteboard"}:
-            from benchmark.tasks.extra.wiping import configure_contacts
-            configure_contacts(cfg)
-        if task["episode_config"]["task_type"] == "ram":
-            from benchmark.tasks.extra.assembly import configure_contacts
-            configure_contacts(cfg)
-        if task["episode_config"]["task_type"] == "surface_inspection":
-            from benchmark.tasks.extra.inspection import configure_contacts
-            configure_contacts(cfg)
-        if task["episode_config"]["task_type"] == "press_slide":
-            from benchmark.tasks.extra.latch import configure_contacts
-            configure_contacts(cfg)
+        if implementation.contacts is not None:
+            implementation.load("contacts")(cfg)
         if task["episode_config"]["task_type"] == "stand":
             cfg.scene.support_contact.filter_prim_paths_expr.append("{ENV_REGEX_NS}/cradle/Fixture")
     if task["episode_config"]["task_type"] in {"pivot", "cap"}:
@@ -448,7 +422,6 @@ def make_extra_env_cfg(task, seed=0, *, device="cuda:0", cameras=True, physics_d
         cfg.scene.support_contact = ContactSensorCfg(prim_path=f"{{ENV_REGEX_NS}}/mechanism/{body}",
             update_period=0.0, history_length=cfg.decimation,
             filter_prim_paths_expr=[f"{{ENV_REGEX_NS}}/{target}" for target in targets])
-    configure_rgb_cameras(cfg.scene, suite="tac_extra")
     if cameras and task["episode_config"]["task_type"] == "slice":
         from benchmark.backends.gsmini.sensors import configure_marker_motion, tactile_marker_motion, TactileObservationsCfg
         configure_marker_motion(cfg, target_path=cfg.scene.knife.prim_path + "/Piece",
@@ -463,11 +436,6 @@ def make_extra_env_cfg(task, seed=0, *, device="cuda:0", cameras=True, physics_d
                 params={"sensor_name": "gsmini_right"})
 
         cfg.observations.tactile = CuttingTactileObservationsCfg()
-    if native_contacts:
-        # The shared recording/conversion contract uses one RGB image shape.
-        # Keep the front camera optics and all legacy task camera sizes intact.
-        cfg.scene.wristview.width = cfg.scene.agentview.width
-        cfg.scene.wristview.height = cfg.scene.agentview.height
     configure_task_lighting(cfg.scene, task)
     if not cameras:
         cfg.scene.agentview = cfg.scene.wristview = None
@@ -483,60 +451,43 @@ class ExtraEnvironment:
     efforts are the documented springs, dampers and switch potential.
     """
 
-    def __new__(cls, task_id, *args, **kwargs):
-        from benchmark.catalog import get_task, is_extra_scene
-        if cls is ExtraEnvironment and is_extra_scene(get_task("tac_extra", task_id)):
+    def __new__(cls, task, *args, **kwargs):
+        if cls is ExtraEnvironment and is_extra_scene(task):
             from benchmark.tasks.extra.scenes import ExtraSceneEnvironment
-            return ExtraSceneEnvironment(task_id, *args, **kwargs)
+            return ExtraSceneEnvironment(task, *args, **kwargs)
         return super().__new__(cls)
 
-    def __init__(self, task_id, seed=0, *, device="cuda:0", cameras=True, physics_dt=None,
-                 validate_reset=True, camera_shapes=None):
+    def __init__(self, task, seed=0, *, device="cuda:0", cameras=True, recorded_contract=None):
         import torch
         from isaaclab.envs import ManagerBasedEnv
-        from benchmark.catalog import get_task
+        from benchmark.backends.gsmini.environment import initialize_motion_runtime
 
-        self.task = get_task("tac_extra", task_id)
-        cfg = make_extra_env_cfg(self.task, seed, device=device, cameras=cameras, physics_dt=physics_dt)
-        if camera_shapes is not None:
-            from benchmark.scene.cameras import configure_camera_shapes
-            configure_camera_shapes(cfg.scene, camera_shapes)
+        self.task = task
+        cfg = make_extra_env_cfg(self.task, seed, device=device, cameras=cameras,
+                                 recorded_contract=recorded_contract)
         self.env = ManagerBasedEnv(cfg=cfg)
+        initialize_motion_runtime(self)
         self.scene, self.sim, self.cfg = self.env.scene, self.env.sim, self.env.cfg
+        self._visual_surface_cache = None
         self.device, self.step_dt = self.env.device, self.env.step_dt
         self.num_envs, self.action_manager = 1, self.env.action_manager
+        self.policy_evaluation = False
+        self.episode = None
+        self.expert_phase = 0
         self.extra_step_counter = 0
         self.action = torch.zeros_like(self.action_manager.action)
         self.progress = ExtraProgress(self.task)
         self.cutting = None
         if self.task["episode_config"]["task_type"] == "slice":
-            from benchmark.tasks.extra.cutting import CuttingRuntime
-            if self.task["episode_config"].get("shared_scene"):
+            if self.task["episode_config"]["shared_scene"]:
                 from benchmark.tasks.extra.shared_cutting import SharedCuttingRuntime
                 self.cutting = SharedCuttingRuntime(self)
             else:
                 self.cutting = CuttingRuntime(self)
         self._resetting = False
-        self.contact_runtime = None
-        from benchmark.tasks.extra.contact_runtime import CONTACT_KINDS, ContactRuntime
-        if self.task["episode_config"]["task_type"] in {"wipe_bottle", "wipe_whiteboard"}:
-            from benchmark.tasks.extra.wiping import WipingRuntime
-            self.contact_runtime = WipingRuntime(self)
-        elif self.task["episode_config"]["task_type"] == "ram":
-            from benchmark.tasks.extra.assembly import RamRuntime
-            self.contact_runtime = RamRuntime(self)
-        elif self.task["episode_config"]["task_type"] == "surface_inspection":
-            from benchmark.tasks.extra.inspection import InspectionRuntime
-            self.contact_runtime = InspectionRuntime(self)
-        elif self.task["episode_config"]["task_type"] == "press_slide":
-            from benchmark.tasks.extra.latch import LatchRuntime
-            self.contact_runtime = LatchRuntime(self)
-        elif self.task["episode_config"]["task_type"] == "stand":
-            from benchmark.tasks.extra.placement import StandRuntime
-            self.contact_runtime = StandRuntime(self)
-        elif self.task["episode_config"]["task_type"] in CONTACT_KINDS:
-            self.contact_runtime = ContactRuntime(self)
-        self.validate_reset = validate_reset
+        implementation = IMPLEMENTATIONS[self.task["episode_config"]["task_type"]]
+        self.contact_runtime = (implementation.load("runtime")(self)
+                                if implementation.runtime is not None else None)
         try:
             self._configure_cabinet_integrity()
             from benchmark.tasks.extra.visuals import apply_extra_materials
@@ -553,13 +504,7 @@ class ExtraEnvironment:
             raise AttributeError(name)
         return getattr(self.env, name)
 
-    @property
-    def diagnostic_object(self):
-        return self.scene["mechanism"]
-
-    def reset(self, *, seed=0, options=None):
-        if options:
-            raise ValueError("Extra reset accepts seed only; physics parameters are fixed")
+    def reset(self, *, seed=0):
         self.reset_validation = []
 
         def accept(poses):
@@ -570,36 +515,31 @@ class ExtraEnvironment:
             check = inspect_reset(self) if self.cutting is None else {"passed": True, "errors": []}
             check["agentview"] = native_view_report(self)
             check["passed"] &= check["agentview"]["passed"]
+            failures = []
             if not check["agentview"]["passed"]:
                 check["errors"].append("AgentView framing or operation-surface visibility failed")
             if check["passed"]:
                 check["reachability"] = check_reachability(self)
                 check["passed"] = check["reachability"]["passed"]
+                failures = [r["waypoint"] for r in check["reachability"]["waypoints"]
+                            if not r["reachable"]]
             self.reset_validation.append(check)
             if not check["passed"]:
-                failures = [r["waypoint"] for r in check.get("reachability", {}).get("waypoints", [])
-                            if not r["reachable"]]
                 print(f"[EXTRA RESET REJECT] task={self.task['task_id']} seed={seed} "
                       f"errors={check['errors']} unreachable={failures}",flush=True)
             return check["passed"]
 
-        if self.validate_reset:
-            try:
-                sample_extra_reset(self.task, seed, reachable=accept,
-                                   max_attempts=self.task["reset_contract"]["max_attempts"])
-            except RuntimeError as error:
-                last = self.reset_validation[-1] if self.reset_validation else {}
-                failures = [r["waypoint"] for r in last.get("reachability", {}).get("waypoints", [])
-                            if not r["reachable"]]
-                raise RuntimeError(f"Extra task {self.task['task_id']} seed {seed}: {error}; "
-                                   f"reset errors={last.get('errors', [])}; unreachable waypoints={failures}") from error
-        else:
-            self._apply_reset_layout(seed, sample_extra_reset(self.task, seed))
+        try:
+            sample_extra_reset(self.task, seed, reachable=accept)
+        except RuntimeError as error:
+            last = self.reset_validation[-1] if self.reset_validation else None
+            raise RuntimeError(f"Extra task {self.task['task_id']} seed {seed}: {error}; "
+                               f"last reset check={last}") from error
         return self.env.observation_manager.compute(), {"suite": "tac_extra", "task_id": self.task["task_id"],
             "seed": seed, "reset": deepcopy(self.reset_poses),
-            "reset_attempts": sum("agentview" in row for row in self.reset_validation) or 1,
-            "agentview_validated": bool(self.reset_validation and self.reset_validation[-1].get("agentview", {}).get("passed", False)),
-            "reset_validated": bool(self.reset_validation and self.reset_validation[-1]["passed"])}
+            "reset_attempts": sum("agentview" in row for row in self.reset_validation),
+            "agentview_validated": self.reset_validation[-1]["agentview"]["passed"],
+            "reset_validated": self.reset_validation[-1]["passed"]}
 
     def _apply_reset_layout(self, seed, poses):
         import torch
@@ -613,10 +553,10 @@ class ExtraEnvironment:
             poses = supported_roll_reset_poses(self, poses)
         if self.task["episode_config"]["task_type"] == "surface_inspection":
             from benchmark.tasks.extra.inspection import supported_reset_poses
-            poses = supported_reset_poses(self, poses)
+            poses = supported_reset_poses(poses)
         if self.task["episode_config"]["task_type"] == "press_slide":
             from benchmark.tasks.extra.latch import supported_reset_poses
-            poses = supported_reset_poses(self, poses)
+            poses = supported_reset_poses(poses)
         if self.task["episode_config"]["task_type"] == "stand":
             from benchmark.tasks.extra.placement import supported_reset_poses
             poses = supported_reset_poses(self, poses)
@@ -639,7 +579,7 @@ class ExtraEnvironment:
                     q[:, asset.joint_names.index(joint)] = value
                 asset.write_joint_state_to_sim(q, torch.zeros_like(q))
                 target = torch.zeros_like(q)
-                for joint, passive in spec.get("passive_actuators", {}).items():
+                for joint, passive in spec["passive_actuators"].items():
                     target[:, asset.joint_names.index(joint)] = passive["target"]
                 asset.set_joint_position_target(target)
         self.scene.write_data_to_sim()
@@ -663,7 +603,7 @@ class ExtraEnvironment:
             self.env.step(self.action)
         if self.cutting is not None:
             extra_settle_steps = 0
-            if self.task["episode_config"].get("shared_scene"):
+            if self.task["episode_config"]["shared_scene"]:
                 # Imported compliant foods can still roll after the common
                 # one-second warmup. Hold the same physical grasp and wait;
                 # never reset a moving food's pose or velocity to make it still.
@@ -674,11 +614,11 @@ class ExtraEnvironment:
                     self.env.step(self.action)
                     extra_settle_steps += 1
                 self.shared_food_settle_steps = extra_settle_steps
-            self.cutting.validate_reset()
+            resting = self.cutting.validate_reset()
             self.reset_validation.append({"passed": True, "kind": "cutting_intact_settled_grasp",
                                           **({"extra_food_settle_steps":extra_settle_steps}
-                                             if self.task["episode_config"].get("shared_scene") else {}),
-                                          "resting": self.cutting.metrics()})
+                                             if self.task["episode_config"]["shared_scene"] else {}),
+                                          "resting": resting})
         self.initial_state = self._snapshot()
         self.seed_value = seed
         self.reset_poses = poses
@@ -748,7 +688,7 @@ class ExtraEnvironment:
         quaternions = asset.data.body_quat_w[0].cpu().numpy()
         if not np.isfinite(positions).all() or not np.isfinite(quaternions).all():
             raise RuntimeError("Non-finite cabinet attachment transforms")
-        rotations = Rotation.from_quat(quaternions[:, [1, 2, 3, 0]])
+        rotations = Rotation.from_quat(quaternions, scalar_first=True)
         position_error = angle_error = 0.0
         for frame in self._cabinet_frames:
             a, b = frame["parent"], frame["child"]
@@ -773,9 +713,9 @@ class ExtraEnvironment:
         expected = np.array(self.reset_poses["mechanism"]["position"])+self.scene.env_origins[0].cpu().numpy()
         mount_error = float(np.linalg.norm(root-expected))
         q = self.reset_poses["mechanism"]["quaternion_wxyz"]
-        expected_rotation = Rotation.from_quat([*q[1:], q[0]])
+        expected_rotation = Rotation.from_quat(q, scalar_first=True)
         q = asset.data.root_quat_w[0].cpu().numpy()
-        mount_angle = float((expected_rotation.inv()*Rotation.from_quat(q[[1, 2, 3, 0]])).magnitude())
+        mount_angle = float((expected_rotation.inv()*Rotation.from_quat(q, scalar_first=True)).magnitude())
         config = self.task["success_config"]
         intact = (position_error <= config["max_attachment_error_m"]
                   and angle_error <= config["max_attachment_angle_rad"]
@@ -795,12 +735,11 @@ class ExtraEnvironment:
         hand = self.scene["robot"]
         hand_index = hand.body_names.index("panda_hand")
         def rotation(q):
-            w, x, y, z = q.cpu().tolist()
-            return Rotation.from_quat([x, y, z, w])
+            return Rotation.from_quat(q.cpu().tolist(), scalar_first=True)
         snapshot = {"position": data.root_pos_w[0].cpu().numpy().copy(),
                     "rotation": rotation(data.root_quat_w[0]),
                     "hand_rotation": rotation(hand.data.body_quat_w[0, hand_index])}
-        if self.task["episode_config"].get("target_joint"):
+        if self.task["episode_config"]["target_joint"]:
             j = obj.joint_names.index(self.task["episode_config"]["target_joint"])
             snapshot["joint_position"] = float(data.joint_pos[0, j])
         return snapshot
@@ -813,9 +752,7 @@ class ExtraEnvironment:
         from scipy.spatial.transform import Rotation
 
         def force(name):
-            sensor = self.scene.sensors.get(name)
-            if sensor is None:
-                return 0.0
+            sensor = self.scene[name]
             values = sensor.data.force_matrix_w
             if values is None:
                 raise RuntimeError(f"Missing filtered Extra contact data: {name}")
@@ -880,17 +817,17 @@ class ExtraEnvironment:
             if not valid.any():
                 return {**state, "path_bin": -1, "cross_track_m": 1.0}
             point = now["rotation"].inv().apply(contacts[valid].mean(dim=0).cpu().numpy()-now["position"])
-            x = np.linspace(-0.08, 0.08, self.task["goals"][0]["bins"])
-            y = 0.004*np.sin(2*np.pi*x/0.16)
+            from benchmark.tasks.extra.contour import contour_centerline
+
+            goal = self.task["goals"][0]
+            x, y, _ = contour_centerline(goal)
             index = int(np.argmin(abs(x-point[0])))
-            state.update(path_bin=index, cross_track_m=float(abs(abs(point[1]-y[index])-0.003)),
+            half_width = goal["path_geometry"]["half_width_m"]
+            state.update(path_bin=index, cross_track_m=float(abs(abs(point[1]-y[index])-half_width)),
                          path_position_local_m=point.tolist())
         return state
 
     def step(self, action):
-        import torch
-        if action.shape != self.action.shape or not torch.isfinite(action).all():
-            raise ValueError(f"Extra action must be finite with shape {tuple(self.action.shape)}")
         if action is not self.action:
             self.action.copy_(action)
         observations, info = self.env.step(self.action)
@@ -901,7 +838,7 @@ class ExtraEnvironment:
             result = deepcopy(self.progress.result)
         else:
             result = self.progress.update(self.read_task_state(), self.step_dt, sample_id=self.extra_step_counter)
-        timed_out = (not getattr(self, "policy_evaluation", False)
+        timed_out = (not self.policy_evaluation
                      and self.extra_step_counter*self.step_dt >= self.task["episode_config"]["timeout_s"])
         if self.task["episode_config"]["task_type"] == "slice" and timed_out:
             result = {**result, "success": False, "reason": "cutting episode timed out; reset required"}

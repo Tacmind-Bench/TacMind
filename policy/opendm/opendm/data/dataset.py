@@ -1,6 +1,8 @@
 import json
 import os
 import random
+import sys
+from collections import OrderedDict
 
 import megfile
 import orjson
@@ -19,6 +21,8 @@ class JsonlDataset(Dataset):
         drop_last_frame: bool = True,
         tail_resample_count: int = 0,
         tail_global_resample_count: int = 0,
+        *,
+        cache_bytes: int = 0,
     ):
         self.jsonl_dir = jsonl_dir
         self.transforms = transforms
@@ -29,7 +33,14 @@ class JsonlDataset(Dataset):
         self.tail_global_resample_count = int(tail_global_resample_count)
         if self.tail_resample_count < 0 or self.tail_global_resample_count < 0:
             raise ValueError("tail resample counts must be non-negative")
+        self.cache_bytes = cache_bytes
+        self._episodes = OrderedDict()
+        self._cached_bytes = 0
         self._build_index()
+
+    def __getstate__(self):
+        # Spawned workers populate their own caches.
+        return {**self.__dict__, "_episodes": OrderedDict(), "_cached_bytes": 0}
 
     def _build_index(self):
         index_cache = self._get_index_cache(self.jsonl_dir)
@@ -37,13 +48,12 @@ class JsonlDataset(Dataset):
 
         sample_index = []
         file_to_id = {}
-        file_id_counter = 0
-        for jsonl_file, num_samples in file_to_nsamples.items():
-            file_to_id[jsonl_file] = file_id_counter
-            length_decrease = 1 if self.drop_last_frame else 0
-            for frame_index in range(max(0, num_samples - length_decrease)):
-                sample_index.append((file_id_counter, frame_index))
-            file_id_counter += 1
+        for file_id, (jsonl_file, num_samples) in enumerate(file_to_nsamples.items()):
+            file_to_id[jsonl_file] = file_id
+            training_frames = num_samples - int(self.drop_last_frame)
+            if training_frames < 1:
+                raise ValueError(f"No trainable frames in episode {jsonl_file}")
+            sample_index.extend((file_id, frame_index) for frame_index in range(training_frames))
         self.sample_index = sample_index
         self.id_to_jsonl = {v: k for k, v in file_to_id.items()}
         self.total_samples = len(self.sample_index)
@@ -55,10 +65,27 @@ class JsonlDataset(Dataset):
                 return json.load(f)
         return build_index_cache(jsonl_dir)
 
+    def _episode_lines(self, path: str) -> list[str]:
+        cached = self._episodes.get(path)
+        if cached is not None:
+            self._episodes.move_to_end(path)
+            return list(cached[0])
+        lines = _read_jsonl_lines(path)
+        if self.cache_bytes:
+            stored = tuple(lines)
+            size = sys.getsizeof(stored) + sum(map(sys.getsizeof, stored))
+            if size <= self.cache_bytes:
+                while self._cached_bytes + size > self.cache_bytes:
+                    _, (_, removed) = self._episodes.popitem(last=False)
+                    self._cached_bytes -= removed
+                self._episodes[path] = stored, size
+                self._cached_bytes += size
+        return lines
+
     def __getitem__(self, idx: int) -> dict:
         file_index, frame_index = self.sample_index[idx]
         jsonl_file = self.id_to_jsonl[file_index]
-        lines = _read_jsonl_lines(jsonl_file)
+        lines = self._episode_lines(jsonl_file)
         if (
             self.tail_resample_count
             and frame_index >= len(lines) - self.tail_resample_count
@@ -94,18 +121,8 @@ class JsonlDataset(Dataset):
 
 
 def _read_jsonl_lines(file_path: str) -> list[str]:
-    try:
-        return open(file_path).readlines()
-    except Exception:
-        return megfile.smart_open(file_path, "r").readlines()
-
-
-def _load_jsonl(file_path: str) -> list:
-    try:
-        f = open(file_path).readlines()
-    except Exception:
-        f = megfile.smart_open(file_path, "r").readlines()
-    return [line for line in f if line.strip()]
+    with megfile.smart_open(file_path, "r") as stream:
+        return [line for line in stream if line.strip()]
 
 
 def build_index_cache(jsonl_dir: str) -> dict:
@@ -119,7 +136,7 @@ def build_index_cache(jsonl_dir: str) -> dict:
     data = {}
     total_samples = 0
     for jsonl_file in tqdm(jsonl_files, desc="Building index cache"):
-        num_lines = len(_load_jsonl(jsonl_file))
+        num_lines = len(_read_jsonl_lines(jsonl_file))
         data[jsonl_file] = num_lines
         total_samples += num_lines
     index_cache = {"data": data}

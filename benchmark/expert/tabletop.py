@@ -2,54 +2,24 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 
-from benchmark.tasks.success import TaskSuccessMonitor, check_task_success, _task_object_goal, _insertion_errors, verify_task_success
-from benchmark.catalog import TABLETOP_IDENTITIES, get_task, tabletop_variant
-from benchmark.scene.reset import robot_joint_defaults
-from benchmark.expert.capabilities import REUSABLE_GSMINI_TASK_IDS, SHARED_TABLETOP_EXPERT_FAMILIES
-from benchmark.backends.gsmini.environment import GSminiCollectionSession, _asset_geometry, _hold_current_arm_action, initialize_task_environment, _make_env_cfg, reset_tabletop_task
-from benchmark.backends.gsmini.motion import _attach_payload_for_planning, _check_grasp_motion, _create_motion_planner, _gripper_opening, _make_pose_controller, _move, _move_object_pose, _nearest_joint_solution, _object_pose_hand_goal, _open_gripper, _planner_joint_state, _rotation_pose, _tcp_object_pose, _verify_pose_stability
-from benchmark.backends.gsmini.recording import _finish_episode, _prepare_output_path, _prepare_recording_step, _start_episode
-
-BORE_RADIAL_CLEARANCE = 0.00035  # 0.30 mm nominal gap plus a 0.05 mm control tolerance.
-
-
-class TubeCollectionSession:
-    """Own one GSmini Precision 0 environment and warmed planner across recordings."""
-
-    def __init__(self):
-        self.resources = ExitStack()
-        self.env = None
-        self.planner = None
-        self.planner_seed = None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        try:
-            if self.planner is not None:
-                self.planner.destroy()
-        finally:
-            self.resources.close()
-
-    def acquire_planner(self, env, seed, world, *cache_worlds, **options):
-        if self.planner is None:
-            self.planner = _create_motion_planner(env, seed, world, *cache_worlds, **options)
-            self.planner_seed = seed
-            self.planner.warmup(enable_graph=True, num_warmup_iterations=1)
-        else:
-            from curobo.types import ToolPoseCriteria
-            from benchmark.backends.gsmini.workspace import update_collision_world
-
-            self.planner.attachment_manager.detach()
-            self.planner.update_tool_pose_criteria({"panda_hand": ToolPoseCriteria()})
-            update_collision_world(self.planner, world)
-            self.planner.reset_seed()
-        return self.planner
+from benchmark.tasks.success import (
+    GoalNotReached, TaskSuccessMonitor, _task_object_goal, _insertion_errors,
+    minimum_retrieval_distance, verify_task_success,
+)
+from benchmark.backends.gsmini.environment import GSminiCollectionSession, GSminiRuntimeMixin, _hold_current_arm_action, initialize_task_environment, _make_env_cfg
+from benchmark.backends.gsmini.geometry import _asset_geometry
+from benchmark.backends.gsmini.episode import prepare_tabletop_episode
+from benchmark.backends.gsmini.motion import (
+    _attach_payload_for_planning, _check_grasp_motion, _gripper_opening, _make_pose_controller,
+    _move, _move_object_pose, _nearest_joint_solution, _object_pose_hand_goal, _open_gripper,
+    _planner_joint_state, _rotation_pose, _tcp_object_pose, _verify_pose_stability,
+    collection_motion_planner,
+)
+from benchmark.backends.gsmini.recording import _prepare_recording_step, _start_episode
 
 
 def _peg_gripper_command(command, force, target_force, vertical_speed):
@@ -164,8 +134,24 @@ def _sorting_slots(points, seed):
     return slots, _search_order(len(slots), seed)
 
 
-def _search_sorting_ball(resources, env, app, planner, action, task, seed):
+def _verify_sorting_housing_clearance(env):
+    """Reject housing contact at any of the preceding physics substeps."""
+    import math
+    import torch
+
+    sensors = [env.scene[f"gsmini_{side}_case_contact"].data for side in ("left", "right")]
+    forces = torch.cat([history.reshape(-1, 3) for data in sensors
+                        for history in (data.net_forces_w_history, data.force_matrix_w_history)])
+    peak = forces.norm(dim=-1).max().item()
+    if not math.isfinite(peak):
+        raise RuntimeError("Ball sorting received non-finite GSmini housing contact forces")
+    if peak > 0.0:
+        raise GoalNotReached(f"Ball sorting touched a GSmini housing ({peak:.3f} N)")
+
+
+def _search_sorting_ball(resources, env, app, planner, action, task, seed, *, suite):
     """Probe randomized physical slots, retaining rejected grasps in the episode."""
+    import torch
     from curobo.types import Pose
     from benchmark.backends.gsmini.motion import _servo_hand_pose
     from benchmark.catalog import candidate_names as _candidate_names
@@ -179,7 +165,7 @@ def _search_sorting_ball(resources, env, app, planner, action, task, seed):
     points = {}
     for name in task["tactile_targets"]:
         with _candidate_binding(env, name, target):
-            points[name] = _geometric_grasp_position(env, dict(task, obj_of_interest=[name]))[0, :2].tolist()
+            points[name] = _geometric_grasp_position(env, dict(task, obj_of_interest=[name]), suite=suite)[0, :2].tolist()
     slots, order = _sorting_slots(points, seed)
     attempts = ExitStack()
     resources.callback(attempts.close)
@@ -192,28 +178,43 @@ def _search_sorting_ball(resources, env, app, planner, action, task, seed):
         env.search_slot, env.search_phase, env.search_match = slot, 0, -1
         action[:, -1] = 1.0
         update_collision_world(planner, read_collision_world(env, ("Table", *(n for n in task["objects"] if n != name))))
-        center = _geometric_grasp_position(env, candidate_task)
+        center = _geometric_grasp_position(env, candidate_task, suite=suite)
         overhead = center.clone()
         overhead[:, 2] += 0.10
         _move(env, app, planner, action, overhead, "search_approach")
         env.search_phase = 1
-        _grasp_with_contact(env, app, action, candidate_task, grasp_height=0.008)
-        _verify_candidate_contact(candidate_forces(slot))
+        probe_forces = partial(candidate_forces, slot)
+        # Limit each finger's commanded change to 0.5 mm per control step.
+        _grasp_with_contact(env, app, action, candidate_task,
+                            contact_forces=probe_forces,
+                            max_close_command_step=0.025, min_force_n=0.01)
         # Same post-contact metadata teacher as the blind expert, not a tactile classifier.
         matched = name == target
         env.search_match, env.search_phase = int(matched), 3 if matched else 2
-        hold(env, app, action, env.step_dt)
+        hold(env, app, action, 0.5)
+        _verify_candidate_contact(probe_forces())
         print(f"[SEARCH] slot={slot}, bilateral contact, match={matched}", flush=True)
         return matched
 
     release = partial(_release_search_candidate, env, app, planner, action, attempts)
 
-    _search_until_match(order, probe, release)
+    selected = _search_until_match(order, probe, release)
+    lift_forces = partial(candidate_forces, selected)
+    lift_preload_n = 3.0
+    lift_close_step = 0.005
+    # The same light probe is used for both balls. Increase the preload only
+    # after recognition so the gel pads can carry the golf ball during the lift.
+    _grasp_with_contact(env, app, action, task,
+                        contact_forces=lift_forces, max_close_command_step=lift_close_step,
+                        min_force_n=lift_preload_n)
     env.grasp_center_local = _object_center_local(env, task)[None]
     env.grasp_reference = _tcp_object_pose(env)
-    source_height = Pose(env.scene["object"].data.root_pos_w,
-                         env.scene["object"].data.root_quat_w).transform_points(
-                             env.grasp_center_local)[:, 2].clone()
+    ball = env.scene["object"].data
+
+    def ball_center():
+        return Pose(ball.root_pos_w, ball.root_quat_w).transform_points(env.grasp_center_local)
+
+    source_center = ball_center()
     tcp = env.scene["ee_frame"].data
     start = tcp.target_pos_w[:, 0].clone()
     lift = start.clone()
@@ -222,12 +223,19 @@ def _search_sorting_ball(resources, env, app, planner, action, task, seed):
     quaternion = tcp.target_quat_w[0, 0].tolist()
     for index in range(1, 71):
         point = start + (lift - start) * index / 70
+        # Follow rolling on the pads while retaining the vertical lift target.
+        point[:, :2] += (ball_center() - source_center)[:, :2]
+        normal_loads = lift_forces().norm(dim=-1)
+        if not torch.isfinite(normal_loads).all():
+            raise RuntimeError("Ball sorting received non-finite gel contact forces during lift")
+        correction = (normal_loads.min() - lift_preload_n).clamp(-1.0, 1.0) * lift_close_step
+        action[:, -1] = (action[:, -1] + correction).clamp(-1.0, 1.0)
         _servo_hand_pose(env, app, controller, action, grasp_poses(env, point, quaternion=quaternion))
-    return source_height
+    return source_center[:, 2].clone()
 
 
-def _planner_velocity_scale(task_id: int) -> float:
-    if task_id in (49, 51):
+def _planner_velocity_scale(expert_family: str) -> float:
+    if expert_family in ("tactile_search", "tactile_insertion"):
         return 0.5
     return 1.0
 
@@ -245,13 +253,12 @@ def _retreat_collision_objects(obstacles, target_name: str, object_name: str):
     return ("Table", *dict.fromkeys((*obstacles, target_name, object_name)))
 
 
-def _align_above_bore(track, measure, max_corrections: int = 8,
-                      radial_clearance=BORE_RADIAL_CLEARANCE):
+def _align_above_bore(track, measure, *, max_corrections: int, radial_clearance) -> None:
     """Close small bore-entry residuals with measured IK corrections."""
     for correction in range(max_corrections + 1):
         radial, axial, angle = measure()
         if radial <= radial_clearance and axial <= 0.0005 and angle <= 0.002:
-            return radial, axial, angle
+            return
         if correction == max_corrections:
             raise RuntimeError(
                 "Bulb cannot align within the measured bore clearance: "
@@ -260,20 +267,22 @@ def _align_above_bore(track, measure, max_corrections: int = 8,
         print(f"[THREAD] precision bore correction {correction + 1}: "
               f"radial={radial:.5f}m, axial={axial:.5f}m, angle={angle:.3f}rad",
               flush=True)
-        track(correction + 1)
+        track()
 
 
 @contextmanager
-def _precise_bore_ik(planner):
-    """Tighten cuRobo's early-success gate only for narrow bore tracking."""
-    config = planner.ik_solver.config
-    previous = config.position_tolerance, config.orientation_tolerance
-    config.position_tolerance = 0.0001
-    config.orientation_tolerance = 0.001
+def _precise_bore_planning(planner):
+    """Use the same native IK and trajectory endpoint precision for narrow bores."""
+    configs = (planner.ik_solver.config, planner.trajopt_solver.config)
+    previous = [(config.position_tolerance, config.orientation_tolerance) for config in configs]
+    for config in configs:
+        config.position_tolerance = 0.0001
+        config.orientation_tolerance = 0.001
     try:
         yield
     finally:
-        config.position_tolerance, config.orientation_tolerance = previous
+        for config, tolerances in zip(configs, previous):
+            config.position_tolerance, config.orientation_tolerance = tolerances
 
 
 def _bore_staging_pose(env, goal, object_goal, target_name):
@@ -291,35 +300,37 @@ def _bore_staging_pose(env, goal, object_goal, target_name):
     return Pose(entry + 0.05 * axis, object_goal.quaternion), axis
 
 
-def _geometric_grasp_position(env, task: dict):
+def _geometric_grasp_position(env, task: dict, *, suite: str):
     """Aim at an authored grasp point or the asset's physical bounds center."""
     import torch
     from curobo.types import Pose
 
     name = task["obj_of_interest"][0]
     spec = task["objects"][name]
-    grasp_point = (task.get("reset_contract") or {}).get("grasp_point_local")
-    if grasp_point is None:
-        minimum, maximum, _ = _asset_geometry(spec["type"])
+    family = task["episode_config"]["expert_family"] if suite != "tac_dynamic" else None
+    contract = task.get("reset_contract")
+    if contract and contract["mode"] in ("in_hand", "box_bottom"):
+        grasp_point = contract["grasp_point_local"]
+    else:
+        minimum, maximum = _asset_geometry(spec["type"])
         grasp_point = [(minimum[axis] + maximum[axis]) * 0.5 for axis in range(3)]
-        if (spec["type"] == "test_tube_insert"
-                and task.get("episode_config", {}).get("expert_family") == "tube"):
+        if spec["type"] == "test_tube_insert" and family == "tube":
             # Leave the 130 mm tube's top clear of the GSmini palm (52 mm above TCP).
             grasp_point[2] = 0.085
     center = torch.tensor(grasp_point, device=env.device,
                           dtype=env.scene["object"].data.root_pos_w.dtype)
     center *= torch.tensor(spec["scale"], device=env.device, dtype=center.dtype)
-    if tabletop_variant(task) == 48:
+    if family == "tactile_reorientation":
         # Leave only 7 mm above the pinch so the swinging tip clears the sensor case.
         center[2] = 0.099 * spec["scale"][2]
         center[1] += 0.006
         env.peg_grasp_point_local = center[None].clone()
-    elif tabletop_variant(task) == 49:
+    elif family == "tactile_search":
         # Pinch the upper body with the sensor case clear of the box floor.
         center[2] += 0.010
     elif (spec["type"] == "gear_large"
           or (spec["type"] == "gear_medium"
-              and TABLETOP_IDENTITIES.get(tabletop_variant(task), (None, None))[0] == "tac_extra")):
+              and suite == "tac_extra")):
         # Pinch the upper rim symmetrically; an off-center circular pinch ejects the gear.
         center[2] += 0.025
     elif spec["type"] == "key_insert":
@@ -332,22 +343,6 @@ def _geometric_grasp_position(env, task: dict):
     return Pose(obj.root_pos_w, obj.root_quat_w).transform_points(center.expand_as(obj.root_pos_w))
 
 
-def _verify_uncontacted_object(env, initial_position, initial_quaternion, phase: str):
-    """Reject a pre-grasp route that physically disturbed its target."""
-    import math
-    import torch
-    from curobo.types import Pose
-
-    obj = env.scene["object"].data
-    displacement = torch.linalg.vector_norm(obj.root_pos_w - initial_position, dim=-1).max().item()
-    rotation = Pose(quaternion=obj.root_quat_w).angular_distance(
-        Pose(quaternion=initial_quaternion)).max().item()
-    if (not math.isfinite(displacement) or not math.isfinite(rotation)
-            or displacement > 0.005 or rotation > 0.1):
-        raise RuntimeError(f"{phase} moved bulb before grasp: "
-                           f"position={displacement:.4f}m, rotation={rotation:.3f}rad")
-
-
 def _threaded_object_quaternion(initial_quaternion, yaw_rad: float):
     """Rotate the grasped object around its local insertion axis."""
     from curobo.types import Pose
@@ -357,30 +352,11 @@ def _threaded_object_quaternion(initial_quaternion, yaw_rad: float):
     return _rotation_pose(initial_quaternion).multiply(Pose.from_euler_xyz(euler)).quaternion
 
 
-def _threaded_path_pose(goal, yaw, total_yaw, pitch):
-    """Follow the source's right-handed helix in the socket frame."""
-    import math
-    import torch
-    from curobo.types import Pose
-
-    offset = torch.zeros_like(goal.position)
-    offset[:, 2] = (yaw - total_yaw) * pitch / (2 * math.pi)
-    return Pose(goal.transform_points(offset),
-                _threaded_object_quaternion(goal.quaternion, yaw))
-
-
 def _thread_progress_height(planned, measured, advance):
     """Preserve the 2 mm pitch without lifting the bulb after it settles deeper."""
     import math
 
     return max(0.0, min(planned - max(0.0, advance) * 0.002 / (2 * math.pi), measured))
-
-
-def _threaded_seated(env, task, initial_quaternion):
-    """Stop turning inside the original goal; release and stability checks follow."""
-    return check_task_success(
-        env, task, suite=TABLETOP_IDENTITIES[tabletop_variant(task)][0],
-        initial_quaternion=initial_quaternion)["success"]
 
 
 def _unwrap_thread_angle(measured, reference):
@@ -394,17 +370,6 @@ def _thread_rotation_command(observed, end, lead, bias):
     if observed <= end + lead:
         bias = max(-0.25, min(0.0, bias + 0.2 * (end - observed)))
     return max(end, observed - lead) + bias, bias
-
-
-def _thread_strokes(total_yaw, max_stroke):
-    """Partition a clockwise helix into contiguous bounded wrist rotations."""
-    import math
-
-    if not math.isfinite(total_yaw) or total_yaw >= 0 or not math.isfinite(max_stroke) or max_stroke <= 0:
-        raise ValueError("Thread strokes require negative total yaw and positive stroke length")
-    count = math.ceil(abs(total_yaw) / max_stroke)
-    return [(max(total_yaw, -index * max_stroke), max(total_yaw, -(index + 1) * max_stroke))
-            for index in range(count)]
 
 
 def _thread_grasp(env, *, follow_translation=True, axial_correction_limit=0.0):
@@ -425,144 +390,101 @@ def _thread_grasp(env, *, follow_translation=True, axial_correction_limit=0.0):
 
 def _execute_threaded_insertion(env, app, planner, action, engage_pose,
                                 target_position, initial_quaternion,
-                                angular_speed=0.5, goal_for_duration=None,
-                                tracking_horizon=None, regrasp=None, success_check=None,
-                                engaged_angular_speed=None,
-                                engaged_max_joint_step=0.2, initial_max_joint_step=0.2, contact_progress=False,
+                                *, angular_speed, goal_for_duration,
+                                tracking_horizon, regrasp, success_check,
+                                engaged_angular_speed, engaged_max_joint_step,
+                                initial_max_joint_step=0.2,
                                 follow_grasp_translation=True, rotation_lead_limit=0.3,
                                 grasp_axial_correction=0.0):
     """Center above the bore, then follow the screw path with bounded local IK."""
     import math
     import torch
-    from curobo.types import GoalToolPose, JointState, Pose
+    from curobo.types import GoalToolPose, Pose
     from benchmark.backends.gsmini.execution import step_env
 
     yaw = -(4 * 2 * math.pi + 2.0)
     pitch = 0.002
-    horizon = env.step_dt if tracking_horizon is None else tracking_horizon
     start = Pose(env.scene["object"].data.root_pos_w.clone(),
                  env.scene["object"].data.root_quat_w.clone())
-    if regrasp is not None:
-        env.grasp_reference = _tcp_object_pose(env)
-        print(f"[THREAD] captured grasp={env.grasp_reference.inverse().position.tolist()}, "
-              f"quaternion={env.grasp_reference.inverse().quaternion.tolist()}", flush=True)
-    base_goal = Pose(target_position, initial_quaternion)
-    engage_relative = base_goal.inverse().multiply(engage_pose)
-    approach_relative = base_goal.inverse().multiply(start)
+    env.grasp_reference = _tcp_object_pose(env)
+    world_to_goal = Pose(target_position, initial_quaternion).inverse()
+    engage_relative = world_to_goal.multiply(engage_pose)
+    approach_relative = world_to_goal.multiply(start)
+    approach_delta = engage_relative.position - approach_relative.position
 
     def current_engage(duration=0.0):
-        return (engage_pose if goal_for_duration is None else
-                goal_for_duration(duration).multiply(engage_relative))
+        return goal_for_duration(duration).multiply(engage_relative)
     robot = env.scene["robot"]
     arm = env.action_manager.get_term("arm_action")
     arm_ids, arm_names = robot.find_joints(arm.cfg.joint_names,
                                            preserve_order=arm.cfg.preserve_order)
+    planner_ids = [robot.joint_names.index(name) for name in planner.joint_names]
+    arm_columns = (slice(None) if planner.joint_names == arm_names else
+                   [planner.joint_names.index(name) for name in arm_names])
+    local_axis = start.position.new_tensor([[0.0, 0.0, 1.0]])
     contact_links = planner.kinematics.config.kinematics_config.grasp_contact_link_names or ()
     planner.disable_link_collision(contact_links)
     tracking_bias = torch.zeros_like(start.position)
     tilt_bias = torch.zeros_like(start.quaternion)
     tilt_bias[:, 0] = 1.0
-    stroke = 0
     try:
-        if regrasp is not None:
-            from benchmark.backends.gsmini.motion import _servo_hand_pose
-            controller = _make_pose_controller(env)
+        from benchmark.backends.gsmini.motion import _servo_hand_pose
+        controller = _make_pose_controller(env)
 
-        def track_pose(desired, phase, index):
-            if regrasp is not None:
-                local_axis = desired.position.new_tensor([[0.0, 0.0, 1.0]])
-                wanted_axis = _rotation_pose(desired.quaternion).transform_points(local_axis)
-                actual_axis = _rotation_pose(env.scene["object"].data.root_quat_w).transform_points(local_axis)
-                correction = 0.15 * torch.cross(actual_axis, wanted_axis, dim=-1)
-                correction = torch.cat((torch.ones_like(correction[:, :1]), correction), dim=-1)
-                correction /= correction.norm(dim=-1, keepdim=True)
-                tilt_bias.copy_(_rotation_pose(correction).multiply(_rotation_pose(tilt_bias)).quaternion)
-                vector = tilt_bias[:, 1:]
-                vector *= math.sin(0.125) / vector.norm(dim=-1, keepdim=True).clamp_min(math.sin(0.125))
-                tilt_bias[:, :1] = torch.sqrt(1.0 - vector.square().sum(dim=-1, keepdim=True))
-                desired = Pose(desired.position + tracking_bias,
-                               _rotation_pose(tilt_bias).multiply(_rotation_pose(desired.quaternion)).quaternion)
-                if phase == "screw insertion":
-                    goal = goal_for_duration(horizon)
-                    axis = _rotation_pose(goal.quaternion).transform_points(
-                        desired.position.new_tensor([[0.0, 0.0, 1.0]]))
-                    height = ((desired.position - goal.position) * axis).sum(dim=-1, keepdim=True)
-                    desired.position -= height.clamp_max(0.0) * axis
+        def track_pose(desired, *, aligning=False, screw_frame=None):
+            wanted_axis = _rotation_pose(desired.quaternion).transform_points(local_axis)
+            actual_axis = _rotation_pose(env.scene["object"].data.root_quat_w).transform_points(local_axis)
+            correction = 0.15 * torch.cross(actual_axis, wanted_axis, dim=-1)
+            correction = torch.cat((torch.ones_like(correction[:, :1]), correction), dim=-1)
+            correction /= correction.norm(dim=-1, keepdim=True)
+            tilt_bias.copy_(_rotation_pose(correction).multiply(_rotation_pose(tilt_bias)).quaternion)
+            vector = tilt_bias[:, 1:]
+            vector *= math.sin(0.125) / vector.norm(dim=-1, keepdim=True).clamp_min(math.sin(0.125))
+            tilt_bias[:, :1] = torch.sqrt(1.0 - vector.square().sum(dim=-1, keepdim=True))
+            desired = Pose(desired.position + tracking_bias,
+                           _rotation_pose(tilt_bias).multiply(_rotation_pose(desired.quaternion)).quaternion)
+            if screw_frame is not None:
+                axis = _rotation_pose(screw_frame.quaternion).transform_points(local_axis)
+                height = ((desired.position - screw_frame.position) * axis).sum(dim=-1, keepdim=True)
+                desired.position -= height.clamp_max(0.0) * axis
             grasp = None
-            if regrasp is not None and phase not in ("bore alignment", "precision bore alignment"):
+            if not aligning:
                 grasp = _thread_grasp(env, follow_translation=follow_grasp_translation,
                                       axial_correction_limit=grasp_axial_correction)
             hand_goal = _object_pose_hand_goal(env, desired, grasp=grasp)
-            if regrasp is not None:
-                if contact_progress and phase == "screw insertion":
-                    current = _planner_joint_state(robot, planner)
-                    result = planner.ik_solver.solve_pose(
-                        GoalToolPose.from_poses({"panda_hand": hand_goal}), current,
-                        return_seeds=planner.ik_solver.config.num_seeds)
-                    candidates = result.solution.reshape(env.num_envs, -1, len(planner.joint_names))
-                    try:
-                        solution = _nearest_joint_solution(
-                            candidates, result.success.reshape(env.num_envs, -1), current.position,
-                            limits=robot.data.soft_joint_pos_limits[:, arm_ids], joint_margin=0.05)
-                    except RuntimeError:
-                        pass
-                    else:
-                        joints = JointState.from_position(
-                            solution, joint_names=planner.joint_names).reorder(arm_names).position
-                        action[:, :arm.action_dim] = arm.position_actions(joints)
-                        step_env(env, app, action)
-                        return
-                _servo_hand_pose(env, app, controller, action, hand_goal,
-                                 center_joints=True, max_joint_step=(
-                                     0.2 if phase != "screw insertion" else
-                                     initial_max_joint_step if stroke == 0 else engaged_max_joint_step),
-                                 joint_margin=0.05 if contact_progress else 0.0)
-                return
-            goal = GoalToolPose.from_poses({"panda_hand": hand_goal})
-            current = _planner_joint_state(robot, planner)
-            result = planner.ik_solver.solve_pose(
-                goal, current,
-                return_seeds=planner.ik_solver.config.num_seeds,
-            )
-            success = result.success.reshape(env.num_envs, -1)
-            if not success.any(dim=-1).all():
-                if phase not in ("bore alignment", "precision bore alignment"):
-                    raise RuntimeError(f"Thread control lost local IK during {phase} step {index}")
-                print(f"[THREAD] IK had no valid local solution during {phase} step {index}; "
-                      "replanning this pose with cuRobo MotionPlanner", flush=True)
-                planner.enable_link_collision(contact_links)
-                _move_object_pose(env, app, planner, action, desired, "insertion")
-                planner.disable_link_collision(contact_links)
-                return
-            candidates = result.solution.reshape(
-                env.num_envs, -1, len(planner.joint_names),
-            )
-            solution = _nearest_joint_solution(candidates, success, current.position)
-            joints = JointState.from_position(
-                solution, joint_names=planner.joint_names,
-            ).reorder(arm_names).position
-            action[:, :arm.action_dim] = arm.position_actions(joints[:, :len(arm_ids)])
-            step_env(env, app, action)
+            max_joint_step = 0.2
+            if screw_frame is not None:
+                current = _planner_joint_state(robot, planner)
+                result = planner.ik_solver.solve_pose(
+                    GoalToolPose.from_poses({"panda_hand": hand_goal}), current,
+                    return_seeds=planner.ik_solver.config.num_seeds)
+                candidates = result.solution.reshape(env.num_envs, -1, len(planner.joint_names))
+                try:
+                    solution = _nearest_joint_solution(
+                        candidates, result.success.reshape(env.num_envs, -1), current.position,
+                        limits=robot.data.soft_joint_pos_limits[:, planner_ids], joint_margin=0.05)
+                except RuntimeError:
+                    max_joint_step = initial_max_joint_step if stroke == 0 else engaged_max_joint_step
+                else:
+                    action[:, :arm.action_dim] = arm.position_actions(solution[:, arm_columns])
+                    step_env(env, app, action)
+                    return
+            _servo_hand_pose(env, app, controller, action, hand_goal,
+                             center_joints=True, max_joint_step=max_joint_step,
+                             joint_margin=0.05)
 
         align_error = torch.linalg.vector_norm(engage_pose.position - start.position).max().item()
         align_angle = start.angular_distance(engage_pose).max().item()
         align_steps = max(1, math.ceil(
-            max(align_error / (0.02 if regrasp is not None else 0.005), align_angle / 0.1) / env.step_dt,
+            max(align_error / 0.02, align_angle / 0.1) / env.step_dt,
         ))
         print(f"[THREAD] centering above bore: {align_steps} steps", flush=True)
         for index in range(1, align_steps + 1):
             fraction = index / align_steps
-            desired = Pose(
-                start.position + fraction * (engage_pose.position - start.position),
-                engage_pose.quaternion,
-            )
-            if goal_for_duration is not None:
-                future = goal_for_duration(horizon)
-                desired = Pose(future.transform_points(
-                    approach_relative.position + fraction * (
-                        engage_relative.position - approach_relative.position)),
-                    current_engage(horizon).quaternion)
-            track_pose(desired, "bore alignment", index)
+            future = goal_for_duration(tracking_horizon)
+            desired = Pose(future.transform_points(approach_relative.position + fraction * approach_delta),
+                           future.multiply(engage_relative).quaternion)
+            track_pose(desired, aligning=True)
 
         def measure_alignment():
             aligned = Pose(env.scene["object"].data.root_pos_w,
@@ -572,155 +494,118 @@ def _execute_threaded_insertion(env, app, planner, action, engage_pose,
                 env.task["goals"][0], engage,
                 aligned.position[0] - engage.position[0],
             )
-            angle = aligned.angular_distance(engage).max().item()
-            if regrasp is not None:
-                relative = engage.inverse().multiply(aligned).quaternion[0]
-                angle = 2 * math.atan2(relative[1:3].norm().item(), relative[[0, 3]].norm().item())
+            relative = engage.inverse().multiply(aligned).quaternion[0]
+            angle = 2 * math.atan2(relative[1:3].norm().item(), relative[[0, 3]].norm().item())
             return radial.item(), axial.item(), angle
 
-        with _precise_bore_ik(planner):
-            def correct_bore(index):
-                if regrasp is not None:
-                    tracking_bias.add_(0.2 * (current_engage().position
-                                             - env.scene["object"].data.root_pos_w))
-                    tracking_bias.clamp_(-0.003, 0.003)
-                track_pose(current_engage(horizon), "precision bore alignment", index)
+        with _precise_bore_planning(planner):
+            def correct_bore():
+                tracking_bias.add_(0.2 * (current_engage().position
+                                         - env.scene["object"].data.root_pos_w))
+                tracking_bias.clamp_(-0.003, 0.003)
+                track_pose(current_engage(tracking_horizon), aligning=True)
 
             _align_above_bore(correct_bore, measure_alignment,
-                             max_corrections=40 if regrasp is not None else 8,
-                             radial_clearance=0.00002 if regrasp is not None else BORE_RADIAL_CLEARANCE)
+                             max_corrections=40,
+                             radial_clearance=0.00002)
             aligned = Pose(
                 env.scene["object"].data.root_pos_w.clone(),
                 env.scene["object"].data.root_quat_w.clone(),
             )
-            if regrasp is not None:
-                env.grasp_reference = _tcp_object_pose(env)
-                tracking_bias.zero_()
-                tilt_bias.zero_()
-                tilt_bias[:, 0] = 1.0
+            env.grasp_reference = _tcp_object_pose(env)
+            tracking_bias.zero_()
+            tilt_bias.zero_()
+            tilt_bias[:, 0] = 1.0
 
-            thread_height = -yaw * pitch / (2 * math.pi)
             progress_yaw = 0.0
 
-            def screw_goal(angle, duration=0.0):
-                goal = base_goal if goal_for_duration is None else goal_for_duration(duration)
-                if contact_progress:
-                    offset = torch.zeros_like(goal.position)
-                    offset[:, 2] = max(0.0, thread_height + (angle - progress_yaw) * pitch / (2 * math.pi))
-                    return Pose(goal.transform_points(offset),
-                                _threaded_object_quaternion(goal.quaternion, angle))
-                return _threaded_path_pose(goal, angle, yaw, pitch)
+            def screw_goal(angle, goal):
+                offset = torch.zeros_like(goal.position)
+                offset[:, 2] = max(0.0, thread_height + (angle - progress_yaw) * pitch / (2 * math.pi))
+                return Pose(goal.transform_points(offset),
+                            _threaded_object_quaternion(goal.quaternion, angle))
 
-            def measured_rotation(reference):
+            def step_rotation(reference, end_yaw, lead, angular_bias):
                 nonlocal thread_height, progress_yaw
                 actual = Pose(env.scene["object"].data.root_pos_w,
                               env.scene["object"].data.root_quat_w)
-                goal = base_goal if goal_for_duration is None else goal_for_duration(0.0)
+                goal = goal_for_duration(0.0)
                 local = goal.inverse().multiply(actual)
                 relative = local.quaternion[0]
                 measured = 2 * math.atan2(relative[3].item(), relative[0].item())
                 measured = _unwrap_thread_angle(measured, reference)
-                if contact_progress:
-                    thread_height = _thread_progress_height(
-                        thread_height, local.position[0, 2].item(), progress_yaw - measured)
-                    progress_yaw = measured
-                return relative, measured
+                thread_height = _thread_progress_height(
+                    thread_height, local.position[0, 2].item(), progress_yaw - measured)
+                progress_yaw = measured
+                angle, angular_bias = _thread_rotation_command(measured, end_yaw, lead, angular_bias)
+                future = goal_for_duration(tracking_horizon)
+                track_pose(screw_goal(angle, future), screw_frame=future)
+                return relative, measured, angular_bias
 
-            entry = ((base_goal if goal_for_duration is None else goal_for_duration(horizon))
-                     if contact_progress else screw_goal(0.0, horizon))
+            entry = goal_for_duration(tracking_horizon)
             entry_steps = max(1, math.ceil(
                 torch.linalg.vector_norm(aligned.position - entry.position).max().item()
-                / ((0.02 if contact_progress else 0.005) * env.step_dt)))
-            entry_frame = base_goal if goal_for_duration is None else goal_for_duration(0.0)
+                / (0.02 * env.step_dt)))
+            entry_frame = goal_for_duration(0.0)
             entry_relative = entry_frame.inverse().multiply(aligned)
-            entry_offset = (torch.zeros_like(entry_relative.position) if contact_progress else
-                            entry_frame.inverse().multiply(screw_goal(0.0)).position)
-            previous_height = entry_relative.position[0, 2].item()
+            entry_height = previous_height = entry_relative.position[0, 2].item()
             stalled = 0
             for index in range(1, entry_steps + 1):
                 fraction = index / entry_steps
-                goal = base_goal if goal_for_duration is None else goal_for_duration(horizon)
-                desired = Pose(goal.transform_points(
-                    entry_relative.position * (1 - fraction) + entry_offset * fraction),
-                    goal.quaternion)
-                track_pose(desired, "thread lead-in", index)
-                if contact_progress:
-                    actual = goal.inverse().multiply(Pose(
-                        env.scene["object"].data.root_pos_w, env.scene["object"].data.root_quat_w))
-                    commanded = entry_relative.position[0, 2].item() * (1 - fraction)
-                    height = actual.position[0, 2].item()
-                    stalled = stalled + 1 if height - commanded > 0.001 and abs(height - previous_height) < 0.0002 else 0
-                    previous_height = height
-                    if stalled >= 2:
-                        print(f"[THREAD] measured contact entry at {height:.5f}m", flush=True)
-                        break
-            if contact_progress:
-                thread_height = max(0.0, previous_height)
-                env.grasp_reference = _tcp_object_pose(env)
+                goal = goal_for_duration(tracking_horizon)
+                desired = Pose(goal.transform_points(entry_relative.position * (1 - fraction)), goal.quaternion)
+                track_pose(desired)
+                actual = goal.inverse().multiply(Pose(
+                    env.scene["object"].data.root_pos_w, env.scene["object"].data.root_quat_w))
+                commanded = entry_height * (1 - fraction)
+                height = actual.position[0, 2].item()
+                stalled = stalled + 1 if height - commanded > 0.001 and abs(height - previous_height) < 0.0002 else 0
+                previous_height = height
+                if stalled >= 2:
+                    print(f"[THREAD] measured contact entry at {height:.5f}m", flush=True)
+                    break
+            thread_height = max(0.0, previous_height)
+            env.grasp_reference = _tcp_object_pose(env)
 
-            target_pose = screw_goal(yaw)
-            strokes = [(0.0, yaw)] if regrasp is None or contact_progress else _thread_strokes(yaw, 3.5)
+            strokes = [(0.0, yaw)]
             for stroke, (start_yaw, end_yaw) in enumerate(strokes):
-                stroke_speed = (angular_speed if stroke == 0 or engaged_angular_speed is None
+                stroke_speed = (angular_speed if stroke == 0
                                 else engaged_angular_speed)
+                lead = min(stroke_speed * tracking_horizon, rotation_lead_limit)
                 steps = max(1, math.ceil(abs(end_yaw - start_yaw) / (stroke_speed * env.step_dt)))
                 print(f"[THREAD] stroke {stroke + 1}/{len(strokes)}: "
                       f"{start_yaw:.3f} -> {end_yaw:.3f}rad, {steps} steps", flush=True)
-                if regrasp is None:
-                    for index in range(1, steps + 1):
-                        angle = start_yaw + (end_yaw - start_yaw) * index / steps
-                        track_pose(screw_goal(angle, horizon), "screw insertion", index)
+                observed = start_yaw
+                angular_bias = 0.0
+                for _ in range(8 * steps):
+                    _, observed, angular_bias = step_rotation(observed, end_yaw, lead, angular_bias)
+                    if success_check():
+                        return
+                    joints = robot.data.joint_pos[:, arm_ids]
+                    limits = robot.data.soft_joint_pos_limits[:, arm_ids]
+                    margin = torch.minimum(joints - limits[:, :, 0], limits[:, :, 1] - joints).min().item()
+                    if margin < 0.15:
+                        if start_yaw - observed < 0.5 or len(strokes) >= 10:
+                            raise RuntimeError("Thread rotation exhausted its safe joint travel")
+                        end_yaw = observed
+                        angular_bias = 0.0
+                        strokes.append((end_yaw, yaw))
+                        _hold_current_arm_action(env, action)
+                        print(f"[THREAD] rewinding at joint margin={margin:.3f}rad", flush=True)
+                        break
+                    if observed <= end_yaw + 0.03:
+                        break
                 else:
-                    observed = start_yaw
-                    angular_bias = 0.0
-                    for index in range(1, 8 * steps + 1):
-                        relative, observed = measured_rotation(observed)
-                        angle, angular_bias = _thread_rotation_command(
-                            observed, end_yaw, min(stroke_speed * horizon, rotation_lead_limit), angular_bias)
-                        desired = screw_goal(angle, horizon)
-                        track_pose(desired, "screw insertion", index)
-                        if success_check is not None and success_check():
-                            return
-                        if contact_progress:
-                            joints = robot.data.joint_pos[:, arm_ids]
-                            limits = robot.data.soft_joint_pos_limits[:, arm_ids]
-                            margin = torch.minimum(joints - limits[:, :, 0], limits[:, :, 1] - joints).min().item()
-                            if margin < 0.15:
-                                if start_yaw - observed < 0.5 or len(strokes) >= 10:
-                                    raise RuntimeError("Thread rotation exhausted its safe joint travel")
-                                end_yaw = observed
-                                angular_bias = 0.0
-                                strokes.append((end_yaw, yaw))
-                                _hold_current_arm_action(env, action)
-                                print(f"[THREAD] rewinding at joint margin={margin:.3f}rad", flush=True)
-                                break
-                        if index % 20 == 0:
-                            tilt = 2 * math.atan2(relative[1:3].norm().item(), relative[[0, 3]].norm().item())
-                            print(f"[THREAD] measured yaw={observed:.3f}rad, tilt={tilt:.3f}rad, "
-                                  f"wrist={robot.data.joint_pos[0, arm_ids[-1]].item():.3f}rad", flush=True)
-                        if observed <= end_yaw + 0.03:
-                            break
-                    else:
-                        raise RuntimeError(f"Thread rotation stalled at {observed:.3f}rad before {end_yaw:.3f}rad")
-                if regrasp is not None:
-                    for index in range(40):
-                        _, observed = measured_rotation(end_yaw)
-                        angle, angular_bias = _thread_rotation_command(
-                            observed, end_yaw, min(stroke_speed * horizon, rotation_lead_limit), angular_bias)
-                        desired = screw_goal(angle, horizon)
-                        track_pose(desired, "screw insertion", index)
-                        if success_check is not None and success_check():
-                            return
-                        actual = Pose(env.scene["object"].data.root_pos_w,
-                                      env.scene["object"].data.root_quat_w)
-                        if actual.angular_distance(screw_goal(end_yaw)).max().item() < 0.03:
-                            break
-                if stroke + 1 < len(strokes):
+                    raise RuntimeError(f"Thread rotation stalled at {observed:.3f}rad before {end_yaw:.3f}rad")
+                for _ in range(40):
+                    _, _, angular_bias = step_rotation(end_yaw, end_yaw, lead, angular_bias)
+                    if success_check():
+                        return
                     actual = Pose(env.scene["object"].data.root_pos_w,
                                   env.scene["object"].data.root_quat_w)
-                    target = screw_goal(end_yaw)
-                    print(f"[THREAD] stroke endpoint error={actual.angular_distance(target).max().item():.3f}rad, "
-                          f"position_error={(actual.position - target.position).tolist()}", flush=True)
+                    if actual.angular_distance(screw_goal(end_yaw, goal_for_duration(0.0))).max().item() < 0.03:
+                        break
+                if stroke + 1 < len(strokes):
                     regrasp(start_yaw - end_yaw)
                     tilt_bias.zero_()
                     tilt_bias[:, 0] = 1.0
@@ -729,9 +614,8 @@ def _execute_threaded_insertion(env, app, planner, action, engage_pose,
 
     actual = Pose(env.scene["object"].data.root_pos_w,
                   env.scene["object"].data.root_quat_w)
-    if goal_for_duration is not None:
-        future = goal_for_duration(0.0)
-        target_pose = Pose(future.position, _threaded_object_quaternion(future.quaternion, yaw))
+    future = goal_for_duration(0.0)
+    target_pose = Pose(future.position, _threaded_object_quaternion(future.quaternion, yaw))
     radial, axial = _insertion_errors(
         env.task["goals"][0], target_pose,
         actual.position[0] - target_pose.position[0],
@@ -742,24 +626,6 @@ def _execute_threaded_insertion(env, app, planner, action, engage_pose,
             f"cuRobo IK insertion endpoint error: radial={radial.item():.4f}m, "
             f"axial={axial.item():.4f}m, angle={angle:.3f}rad"
         )
-
-
-def _bulb_grasp_quaternion(object_quaternion):
-    """Keep the downward grasp while aligning the finger gap to the bulb cross-section."""
-    import math
-    import torch
-    from curobo.types import Pose
-
-    position = torch.zeros((*object_quaternion.shape[:-1], 3),
-                           device=object_quaternion.device, dtype=object_quaternion.dtype)
-    radial_axis = torch.zeros_like(position)
-    radial_axis[..., 1] = 1.0
-    radial_axis = Pose(position, object_quaternion).transform_points(radial_axis)
-    yaw = torch.atan2(radial_axis[..., 0], -radial_axis[..., 1])
-    euler = torch.zeros_like(position)
-    euler[..., 0] = math.pi
-    euler[..., 2] = yaw
-    return Pose.from_euler_xyz(euler).quaternion
 
 
 def _in_hand_object_pose(tcp_position, tcp_quaternion, local_quaternion,
@@ -775,33 +641,9 @@ def _in_hand_object_pose(tcp_position, tcp_quaternion, local_quaternion,
     return tcp_position - grasp_offset, object_quaternion
 
 
-def resolve_tabletop_task(task):
-    if tabletop_variant(task) != 51:
-        return task
-    contract = dict(task["reset_contract"], fingertip_height=0.22)
-    if "grasp_point_local" not in contract:
-        if "grasp_center_local_xy" in contract:
-            xy = contract["grasp_center_local_xy"]
-        else:
-            spec = task["objects"][task["obj_of_interest"][0]]
-            _, _, center = _asset_geometry(spec["type"])
-            xy = center[:2]
-        contract["grasp_point_local"] = [*xy, 0.10]
-    return dict(task, reset_contract=contract)
-
-
-def tabletop_joint_defaults(task):
-    if tabletop_variant(task) == 49:
-        # Prepare the arm above both randomized search slots before the falling
-        # battery settles; the low source pose can intersect its upper body.
-        task = dict(task, reset_contract=dict(task["reset_contract"], fingertip_height=0.22))
-    return robot_joint_defaults(resolve_tabletop_task(task))
-
-
 def _initialize_in_hand(env, task: dict):
     """Apply the documented grasp as an episode reset, before recording actions."""
     import torch
-    from isaaclab.utils.math import quat_from_euler_xyz
 
     contract = task["reset_contract"]
     obj = env.scene["object"]
@@ -811,23 +653,13 @@ def _initialize_in_hand(env, task: dict):
     tcp_quat = tcp.target_quat_w[:, 0]
     dtype = obj.data.root_pos_w.dtype
     device = env.device
-    if "grasp_point_local" in contract:
-        grasp_point = contract["grasp_point_local"]
-    else:
-        _, _, grasp_point = _asset_geometry(spec["type"])
-    if "grasp_center_local_xy" in contract:
-        grasp_point = (*contract["grasp_center_local_xy"], grasp_point[2])
+    grasp_point = contract["grasp_point_local"]
     grasp_local = torch.tensor(grasp_point, device=device, dtype=dtype).expand(env.num_envs, 3)
     scale = torch.tensor(spec["scale"], device=device, dtype=dtype).expand(env.num_envs, 3)
     local_quaternion = torch.tensor(
-        contract.get("in_hand_object_local_quat_wxyz", (0.0, 0.0, 1.0, 0.0)),
+        contract["in_hand_object_local_quat_wxyz"],
         device=device, dtype=tcp_quat.dtype,
     ).expand_as(tcp_quat)
-    yaw = torch.full((env.num_envs,), float(contract.get("grasp_yaw_rad", 0.0)),
-                     device=device, dtype=tcp_quat.dtype)
-    local_yaw = quat_from_euler_xyz(torch.zeros_like(yaw), torch.zeros_like(yaw), yaw)
-    local_quaternion = _rotation_pose(local_quaternion).multiply(
-        _rotation_pose(local_yaw)).quaternion
     center, object_quat = _in_hand_object_pose(
         tcp.target_pos_w[:, 0],
         tcp_quat, local_quaternion, grasp_local, scale,
@@ -839,48 +671,45 @@ def _initialize_in_hand(env, task: dict):
 
 def _check_insertion_motion(env, task: dict, target_name: str):
     """Abort a descending trajectory on lateral drift or loss of the physical grasp."""
+    import math
     import torch
 
     goal = task["goals"][0]
-    xy_threshold = goal.get("thread_engage_xy_threshold", goal["xy_threshold"])
+    threading = task["episode_config"]["expert_family"] == "tactile_threading"
+    xy_threshold = goal["thread_engage_xy_threshold"] if threading else goal["xy_threshold"]
     position = env.scene["object"].data.root_pos_w[0]
     desired_pose = _task_object_goal(env, task, target_name)
     desired = desired_pose.position[0]
     delta = position - desired
     lateral_error, _ = _insertion_errors(goal, desired_pose, delta)
     opening = _gripper_opening(env)[0]
-    motion_xy_threshold = getattr(env, "insertion_motion_xy_threshold", None)
-    if motion_xy_threshold is None:
-        motion_xy_threshold = xy_threshold
-    if "thread_engagement_range" in goal:
-        rim_world = getattr(env, "thread_rim_world", None)
-        axis_world = getattr(env, "thread_axis_world", None)
-        if rim_world is not None and axis_world is not None:
-            rim_clearance = torch.dot(
-                position - rim_world[0], axis_world[0]).item()
-        else:
-            rim_clearance = 0.0
+    motion_xy_threshold = env.insertion_motion_xy_threshold
+    if threading:
+        rim_clearance = torch.dot(
+            position - env.thread_rim_world[0], env.thread_axis_world[0]).item()
+        if not math.isfinite(rim_clearance):
+            raise RuntimeError("Non-finite thread rim clearance during insertion")
         if rim_clearance > 0.003:
             motion_xy_threshold = max(motion_xy_threshold, 0.02)
         else:
             motion_xy_threshold = min(
-                motion_xy_threshold, goal.get("thread_engage_xy_threshold", xy_threshold))
-    valid = (torch.isfinite(torch.cat((position, desired, opening.reshape(1)))).all()
-             & (lateral_error <= motion_xy_threshold)
-             & (opening > 0.001))
-    if getattr(env, "grasp_reference", None) is None:
+                motion_xy_threshold, goal["thread_engage_xy_threshold"])
+    finite = torch.isfinite(torch.cat((position, desired, opening.reshape(1), lateral_error.reshape(1)))).all()
+    valid = finite & (lateral_error <= motion_xy_threshold) & (opening > 0.001)
+    if env.grasp_reference is None:
         tcp = env.scene["ee_frame"].data.target_pos_w[0, 0]
         valid &= torch.linalg.vector_norm(tcp - position) <= 0.045
     if not valid.item():
         radial = lateral_error.item()
         gap = torch.linalg.vector_norm(
             env.scene["ee_frame"].data.target_pos_w[0, 0] - position).item()
-        raise RuntimeError(
+        error_type = GoalNotReached if finite.item() and math.isfinite(gap) else RuntimeError
+        raise error_type(
             f"Insertion stopped: radial={radial:.4f}m/{motion_xy_threshold:.4f}m "
             f"(final tolerance={xy_threshold:.4f}m), "
             f"xyz={delta.tolist()}, "
             f"gripper_opening={opening.item():.4f}m, tcp_gap={gap:.4f}m, "
-            f"grasp_reference={getattr(env, 'grasp_reference', None) is not None}"
+            f"grasp_reference={env.grasp_reference is not None}"
         )
 
 
@@ -888,15 +717,14 @@ def settle_tabletop_scene(env, app, action, task: dict) -> None:
     """Reuse collection settling parameters and checks during policy evaluation."""
     from benchmark.backends.gsmini.execution import settle_object
 
-    task_id = tabletop_variant(task)
     expert_family = task["episode_config"]["expert_family"]
     tube_task = expert_family == "tube"
-    if task_id == 50:
+    if expert_family == "tactile_sorting":
         from benchmark.backends.gsmini.execution import settle_scene as _settle_scene
         _settle_scene(env, app, action, task)
     elif expert_family == "key":
         settle_object(env, app, action, max_displacement=0.06)
-    elif task_id == 52:
+    elif expert_family == "tactile_threading":
         settle_object(env, app, action, max_seconds=5.0,
                       max_angular_speed=0.1, require_velocity_quiet=True)
         _verify_pose_stability(
@@ -919,139 +747,105 @@ def settle_tabletop_scene(env, app, action, task: dict) -> None:
         )
 
 
-def make_tabletop_environment_config(seed: int, task: dict):
+def make_tabletop_environment_config(seed: int, task: dict, *, recorded_contract=None):
     """Build the same task configuration for expert collection and policy evaluation."""
-    task = resolve_tabletop_task(task)
-    cfg = _make_env_cfg(seed, task)
-    if task.get("episode_config", {}).get("expert_family") == "tube":
+    cfg = _make_env_cfg(seed, task, recorded_contract=recorded_contract)
+    if task["episode_config"]["expert_family"] == "tube":
         # Resolve the light tube's clamped contacts without alternating-step slip.
         cfg.scene.robot.spawn.articulation_props.solver_velocity_iteration_count = 4
     cfg.scene.wristview.update_latest_camera_pose = False
-    if tabletop_variant(task) == 52:
+    if task["episode_config"]["expert_family"] == "tactile_threading":
         cfg.episode_length_s = 180.0
-    _configure_bulb_gripper(cfg, task)
+    if recorded_contract is None:
+        _configure_bulb_gripper(cfg, task)
     return cfg
 
 
-def run(app, seed: int, output: Path, task_id: int = 0, *,
-        session: TubeCollectionSession | GSminiCollectionSession | None = None):
-    if type(task_id) is not int or task_id not in TABLETOP_IDENTITIES:
-        raise ValueError(f"Expert unavailable for tabletop strategy {task_id}")
-    suite, public_task_id = TABLETOP_IDENTITIES[task_id]
-    short_suite = suite.removeprefix("tac_")
-    gsmini_base0 = task_id == 0
-    gsmini_threading = task_id == 52
-    if session is not None and public_task_id not in REUSABLE_GSMINI_TASK_IDS.get(short_suite, ()):
-        raise ValueError("Collection session is unavailable for this tabletop strategy")
-    if isinstance(session, GSminiCollectionSession) and session.task_key != (short_suite, public_task_id):
-        raise ValueError("Collection session cannot change tasks")
-    if session is not None and not gsmini_base0 and not isinstance(session, GSminiCollectionSession):
-        raise ValueError("Search and sorting require a task-specific collection session")
-    _prepare_output_path(output)
-
-    import math
-    import torch
-    from curobo.types import Pose
+def make_tabletop_recording_env(cfg, *, verify_housing_clearance=False):
+    """Record pre-action observations, then check the grasp, insertion and goal in order."""
     from isaaclab.envs import ManagerBasedRLEnv
-    from benchmark.backends.gsmini.execution import configure_shutdown, execute_trajectory, hold, plan_grasp, settle_object, step_env, verify_grasp
-    from benchmark.backends.gsmini.workspace import read_collision_world, update_collision_world
 
-    task = get_task(suite, public_task_id)
-    task = resolve_tabletop_task(task)
-    goal = task["goals"][0]
-    expert_family = task.get("episode_config", {}).get("expert_family")
-    adaptive_insertion = expert_family in ("hdmi", "gear") or task_id in (48, 51)
-    adaptive_motion = expert_family in SHARED_TABLETOP_EXPERT_FAMILIES or task_id in (48, 49, 50, 51)
-    angled_insertion = "insertion_entry_local" in goal
-    object_name, target_name = task["obj_of_interest"][0], task["targets"][0]
-    in_hand = (task.get("reset_contract") or {}).get("mode") == "in_hand"
-    obstacles = tuple(name for name in task["objects"]
-                      if name != object_name and (not in_hand or name != target_name))
-
-    class RecordingEnv(ManagerBasedRLEnv):
+    class RecordingEnv(GSminiRuntimeMixin, ManagerBasedRLEnv):
         episode = None
         inserting = False
-        task = None
-        target_name = None
-        grasp_reference = None
-        thread_rim_world = None
-        thread_axis_world = None
         expert_success_monitor = None
 
         def step(self, action):
             _prepare_recording_step(self, action)
             result = super().step(action)
+            if verify_housing_clearance and self.episode is not None:
+                _verify_sorting_housing_clearance(self)
             if self.grasp_reference is not None:
                 _check_grasp_motion(self)
             if self.inserting:
                 _check_insertion_motion(self, self.task, self.target_name)
-            if self.expert_success_monitor is not None:
-                self.expert_success_monitor.update()
+            monitor = self.expert_success_monitor
+            self.expert_step_result = monitor.update() if monitor is not None else None
             return result
+
+    return RecordingEnv(cfg=cfg)
+
+
+def run(app, seed: int, output: Path, task: dict, *, suite: str,
+        session: GSminiCollectionSession | None = None):
+    public_task_id = task["task_id"]
+    gsmini_base0 = (suite, public_task_id) == ("tac_precision", 0)
+    expert_family = task["episode_config"]["expert_family"]
+    gsmini_threading = expert_family == "tactile_threading"
+    in_hand = (task.get("reset_contract") or {}).get("mode") == "in_hand"
+    if gsmini_threading and not in_hand:
+        raise ValueError("The tabletop threading expert requires an in_hand reset")
+
+    import math
+    import torch
+    from curobo.types import Pose
+    from benchmark.backends.gsmini.execution import execute_trajectory, hold, plan_grasp, settle_object, step_env, verify_grasp
+    from benchmark.backends.gsmini.workspace import read_collision_world, update_collision_world
+
+    goal = task["goals"][0]
+    adaptive_insertion = expert_family in ("hdmi", "gear", "tactile_reorientation", "tactile_insertion")
+    monitor_after_release = adaptive_insertion or gsmini_threading or expert_family == "key"
+    angled_insertion = "insertion_entry_local" in goal
+    object_name, target_name = task["obj_of_interest"][0], task["targets"][0]
+    obstacles = tuple(name for name in task["objects"]
+                      if name != object_name and (not in_hand or name != target_name))
 
     with ExitStack() as resources:
         if session is None or session.env is None:
             cfg = make_tabletop_environment_config(seed, task)
-            env = RecordingEnv(cfg=cfg)
+            env = make_tabletop_recording_env(
+                cfg, verify_housing_clearance=expert_family == "tactile_sorting")
             env.task, env.target_name = task, target_name
-            if adaptive_motion:
+            if not gsmini_threading:
                 env.compact_trajectory = True
                 env.motion_tracking_wait_s = 1.0
                 env.motion_tracking_tolerance_rad = 0.005
+                env.motion_insertion_tracking_tolerance_rad = 0.005
                 if not gsmini_base0:
                     env.motion_free_settle_s = 0.0
-                    env.motion_insertion_tracking_tolerance_rad = 0.05 if task_id == 48 else 0.10
+                    env.motion_insertion_tracking_tolerance_rad = 0.05 if expert_family == "tactile_reorientation" else 0.10
             initialize_task_environment(session.resources if session is not None else resources,
-                                       env, seed, configure_shutdown, task=task)
+                                       env, seed, task=task)
             if session is not None:
-                if isinstance(session, GSminiCollectionSession):
-                    session.bind(env)
-                else:
-                    session.env = env
+                session.env = env
         else:
             env = session.env
             env.task, env.target_name = task, target_name
-            if isinstance(session, GSminiCollectionSession):
-                session.reset(short_suite, public_task_id, seed)
-            else:
-                env.episode = None
-                env.grasp_reference = None
-                env.inserting = False
-                env.expert_success_monitor = None
-                env.common_step_counter = env._sim_step_counter = 0
-                env.reset(seed=seed)
-        if task_id == 51:
+            session.reset(seed)
+        if expert_family == "tactile_insertion":
             env.insertion_motion_xy_threshold = max(
                 goal["xy_threshold"], 0.003)
-        elif task_id == 52:
+        elif expert_family == "tactile_threading":
             # Allow brief rim contact while each cuRobo threading waypoint is corrected;
             # final insertion still uses the task's stricter 3 mm tolerance.
             env.insertion_motion_xy_threshold = max(
-                goal["xy_threshold"], goal.get("thread_engage_xy_threshold", 0.004) + 0.004)
+                goal["xy_threshold"], goal["thread_engage_xy_threshold"] + 0.004)
+        else:
+            env.insertion_motion_xy_threshold = goal["xy_threshold"]
         scene = env.scene
 
-        def report_object_motion(phase):
-            velocity = scene["object"].data.root_vel_w[0]
-            linear = torch.linalg.vector_norm(velocity[:3]).item()
-            angular = torch.linalg.vector_norm(velocity[3:]).item()
-            print(f"[OBJECT] {phase}: linear={linear:.4f}m/s, "
-                  f"angular={angular:.4f}rad/s", flush=True)
-
-        def report_bulb_grasp(phase):
-            if task_id == 52:
-                robot = scene["robot"]
-                finger_ids, _ = robot.find_joints(env.cfg.actions.gripper_action.joint_names)
-                print(f"[GRASP] {phase}: tcp={scene['ee_frame'].data.target_pos_w[:, 0].tolist()}, "
-                      f"object={scene['object'].data.root_pos_w.tolist()}, "
-                      f"quat={scene['object'].data.root_quat_w.tolist()}, "
-                      f"finger_q={robot.data.joint_pos[:, finger_ids].tolist()}, "
-                      f"opening={_gripper_opening(env).tolist()}, "
-                      f"velocity={scene['object'].data.root_vel_w.tolist()}", flush=True)
-
-        action = reset_tabletop_task(env, task, suite=TABLETOP_IDENTITIES[tabletop_variant(task)][0], seed=seed,
-                                     allow_in_hand=in_hand, joint_defaults=tabletop_joint_defaults)
-        if task_id == 52:
-            _, target_max, _ = _asset_geometry(task["objects"][target_name]["type"])
+        def initialize_thread_geometry():
+            _, target_max = _asset_geometry(task["objects"][target_name]["type"])
             target = env.scene[target_name].data
             rim_local = torch.tensor(
                 [[0.0, 0.0, target_max[2] * task["objects"][target_name]["scale"][2]]],
@@ -1064,31 +858,19 @@ def run(app, seed: int, output: Path, task_id: int = 0, *,
                 torch.tensor([[0.0, 0.0, 1.0]], device=env.device,
                              dtype=target.root_pos_w.dtype).expand_as(target.root_pos_w)
             )
-        initial_quaternion = None
+        action, _ = prepare_tabletop_episode(
+            env, app, task, seed,
+            after_reset=initialize_thread_geometry if gsmini_threading else None)
+        if gsmini_threading:
+            env.expert_success_monitor = TaskSuccessMonitor(env, task, suite=suite)
         if in_hand:
-            env.sim.forward()
-            env.scene.update(0.0)
-            initial_quaternion = _initialize_in_hand(env, task)
-            action[:, -1] = -1.0
-            hold(env, app, action, 0.5)
             env.grasp_reference = _tcp_object_pose(env)
-        else:
-            action[:, -1] = 1.0
-            settle_tabletop_scene(env, app, action, task)
         source = scene["object"].data.root_pos_w.clone()
-        if task_id == 52:
-            initial_quaternion = scene["object"].data.root_quat_w.clone()
         print(f"[RESET] {suite}:{public_task_id} {task['task_name']}; "
               f"object={source.tolist()}, target_root="
               f"{scene[target_name].data.root_pos_w.tolist()}", flush=True)
-        report_bulb_grasp("after reset settle")
         world_objects = (("Table",) if not in_hand else ()) + obstacles
-        if world_objects:
-            world = read_collision_world(env, world_objects)
-        else:
-            from curobo.scene import Scene
-
-            world = Scene()
+        world = read_collision_world(env, world_objects)
         payload_world = read_collision_world(env, (*world_objects, object_name))
         if in_hand:
             full_payload_world = read_collision_world(
@@ -1096,81 +878,48 @@ def run(app, seed: int, output: Path, task_id: int = 0, *,
             payload_worlds = (payload_world, full_payload_world)
         else:
             payload_worlds = (payload_world,)
-        planner_world = payload_world if task_id == 52 and not in_hand else world
-        planner_options = {"velocity_scale": _planner_velocity_scale(task_id),
+        planner_options = {"velocity_scale": _planner_velocity_scale(expert_family),
                            "num_trajopt_seeds": 1 if gsmini_base0 else None}
-        if session is not None:
-            planner = session.acquire_planner(env, seed, planner_world, *payload_worlds,
-                                              **planner_options)
-        else:
-            planner = resources.enter_context(_create_motion_planner(
-                env, seed, planner_world, *payload_worlds, **planner_options))
-            planner.warmup(enable_graph=True, num_warmup_iterations=1)
+        planner = resources.enter_context(collection_motion_planner(
+            env, seed, world, *payload_worlds, session=session, **planner_options))
 
-        staged = _start_episode(resources, env, output, suite, public_task_id, seed,
+        _start_episode(resources, env, output, suite, seed,
                                 task=task,
                                 extra_env_args={
                                     "search_policy": "independent seeded physical-slot permutation",
                                     "expert_target_source": "post-contact task metadata teacher; not tactile-only recognition",
-                                } if task_id == 50 else (
+                                } if expert_family == "tactile_sorting" else (
                                     {"planner_seed": session.planner_seed,
-                                     "collection_session": True} if isinstance(session, TubeCollectionSession) else {}))
+                                     "collection_session": True} if session is not None else {}))
         grasp_distance_limit = 0.045
-        if task_id == 50:
-            source_height = _search_sorting_ball(resources, env, app, planner, action, task, seed)
-            verify_grasp(env, app, action, source_height, min_height=0.1,
-                         max_distance=0.04, min_opening=0.001,
-                         object_center_local=env.grasp_center_local,
-                         seconds=env.step_dt if adaptive_motion else 1.0)
+        if expert_family == "tactile_sorting":
+            source_height = _search_sorting_ball(resources, env, app, planner, action, task, seed, suite=suite)
+            # Record one held step after the lift; the shared monitor grades this final state.
+            step_env(env, app, action)
         elif not in_hand:
-            grasp_position = _geometric_grasp_position(env, task)
+            grasp_position = _geometric_grasp_position(env, task, suite=suite)
             print(f"[GRASP] physical bounds center={grasp_position.tolist()}", flush=True)
             grasp_quaternion = None
-            if expert_family == "key" or task_id == 48:
+            if expert_family in ("key", "tactile_reorientation"):
+                # The key head is wider across X than the closed GelSight pad gap.
                 grasp_quaternion = (0.0, 2**-0.5, 2**-0.5, 0.0)
-            if task_id == 49:
+            elif expert_family == "tactile_search":
                 grasp_quaternion = (0.0, math.cos(math.pi / 8), math.sin(math.pi / 8), 0.0)
-            if task_id == 52:
-                grasp_quaternion = _bulb_grasp_quaternion(
-                    scene["object"].data.root_quat_w)[0].tolist()
-                print(f"[GRASP] bulb-aligned downward orientation={grasp_quaternion}", flush=True)
-                overhead = grasp_position.clone()
-                overhead[:, 2] += 0.20
-                _move(env, app, planner, action, overhead, "grasp_overhead",
-                      quaternion=grasp_quaternion)
-                _verify_uncontacted_object(env, source, initial_quaternion,
-                                           "Grasp overhead move")
-                update_collision_world(planner, world)
-            if task_id == 48:
+            if expert_family == "tactile_reorientation":
                 _grasp_horizontal_peg(env, app, planner, action, grasp_position, grasp_quaternion)
                 grasp_gap = torch.linalg.vector_norm(env.grasp_reference.position, dim=-1).max().item()
                 grasp_distance_limit = max(0.045, grasp_gap + 0.015)
             else:
-                grasp = plan_grasp(
-                    env, planner, grasp_position=grasp_position,
-                    lift_offset=-0.12,
-                    # The key head is wider across X than the closed GelSight pad gap.
-                    grasp_quaternion=grasp_quaternion,
-                    approach_offset=-0.20 if task_id == 52 else -0.10,
-                )
+                grasp = plan_grasp(env, planner, grasp_position=grasp_position,
+                                   lift_offset=-0.12, grasp_quaternion=grasp_quaternion)
+                tracking_error = 0.05 if gsmini_base0 else 0.005
                 execute_trajectory(env, app, grasp, "approach", action,
-                                   settle_seconds=0.0 if adaptive_motion else 0.3,
-                                   tracking_wait_s=1.0 if adaptive_motion else 0.0,
-                                   max_tracking_error=0.005 if adaptive_motion and not gsmini_base0 else 0.05)
-                if task_id == 52:
-                    _verify_uncontacted_object(env, source, initial_quaternion,
-                                               "Grasp approach")
-                report_bulb_grasp("after approach")
+                                   settle_seconds=0.0, tracking_wait_s=1.0,
+                                   max_tracking_error=tracking_error)
                 # Thin connectors must reach the grasp height before the fingers close.
                 execute_trajectory(env, app, grasp, "grasp", action,
-                                   settle_seconds=0.0 if adaptive_motion else 0.5,
-                                   tracking_wait_s=1.0 if adaptive_motion else 0.0,
-                                   max_tracking_error=(0.0005 if expert_family == "hdmi" else 0.005)
-                                   if adaptive_motion and not gsmini_base0 else 0.05)
-                if task_id == 52:
-                    _verify_uncontacted_object(env, source, initial_quaternion,
-                                               "Open-finger descent")
-                report_bulb_grasp("after grasp pose")
+                                   settle_seconds=0.0, tracking_wait_s=1.0,
+                                   max_tracking_error=0.0005 if expert_family == "hdmi" else tracking_error)
                 if gsmini_base0:
                     close_steps = round(0.35 / env.step_dt)
                     for index in range(1, close_steps + 1):
@@ -1180,29 +929,24 @@ def run(app, seed: int, output: Path, task_id: int = 0, *,
                 else:
                     action[:, -1] = -1.0
                     hold(env, app, action, 0.5)
-                report_bulb_grasp("after closure")
                 env.grasp_reference = _tcp_object_pose(env)
                 grasp_gap = torch.linalg.vector_norm(env.grasp_reference.position, dim=-1).max().item()
                 if expert_family != "hdmi":
                     grasp_distance_limit = max(0.045, grasp_gap + 0.015)
                 execute_trajectory(env, app, grasp, "lift", action,
-                                   settle_seconds=0.0 if adaptive_motion else 0.2,
-                                   tracking_wait_s=1.0 if adaptive_motion else 0.0,
-                                   max_tracking_error=0.005 if adaptive_motion and not gsmini_base0 else 0.05,
-                                   repeat_factor=2 if task_id == 52 else 1)
+                                   settle_seconds=0.0, tracking_wait_s=1.0,
+                                   max_tracking_error=tracking_error)
             verify_grasp(env, app, action,
                          source[:, 2],
                          min_height=0.06, max_distance=grasp_distance_limit,
                          min_opening=0.001,
-                         object_center_local=None,
-                         seconds=env.step_dt if adaptive_motion and task_id != 48 else 1.0)
-        if task_id in (49, 50):
-            if task_id == 49:
+                         seconds=1.0 if expert_family == "tactile_reorientation" else env.step_dt)
+        if expert_family in ("tactile_search", "tactile_sorting"):
+            if expert_family == "tactile_search":
                 target = scene[target_name].data.root_pos_w
-                low, high = goal["distance_range"]
                 current_distance = torch.linalg.vector_norm(
                     scene["object"].data.root_pos_w - target, dim=-1).item()
-                if not low <= current_distance <= high:
+                if current_distance < minimum_retrieval_distance(goal):
                     direction = source[:, :2] - target[:, :2]
                     direction /= torch.linalg.vector_norm(
                         direction, dim=-1, keepdim=True,
@@ -1219,29 +963,25 @@ def run(app, seed: int, output: Path, task_id: int = 0, *,
                         env, app, action, source[:, 2], min_height=0.06,
                         max_distance=grasp_distance_limit, min_opening=0.001,
                     )
+            env.expert_success_monitor = TaskSuccessMonitor(
+                env, task, suite=suite,
+                source_height=source_height if expert_family == "tactile_sorting" else None,
+                object_center_local=env.grasp_center_local if expert_family == "tactile_sorting" else None)
             verify_task_success(
-                env, app, action, task, suite=TABLETOP_IDENTITIES[tabletop_variant(task)][0], backend="gsmini",
-                source_height=source_height if task_id == 50 else None,
-                object_center_local=env.grasp_center_local if task_id == 50 else None)
-            _finish_episode(env, output, staged)
+                env, app, action, task, suite=suite)
             print(f"[SUCCESS] {suite}:{public_task_id} held goal; saved {output}", flush=True)
             return
-        if task_id == 48:
+        if expert_family == "tactile_reorientation":
             _reorient_peg(env, app, action)
+        direct_approach = expert_family in ("hdmi", "tactile_insertion")
+        include_target = direct_approach or gsmini_threading
         _attach_payload_for_planning(
-            env, planner, (*obstacles, target_name) if gsmini_threading else obstacles,
-            read_collision_world, object_name,
-            include_table=not in_hand or gsmini_threading,
-        )
-
+            env, planner, (*obstacles, target_name) if include_target else obstacles,
+            read_collision_world, object_name, include_table=not in_hand or include_target)
         shortcut_transfer = False
-        if task_id == 51 or expert_family == "hdmi":
+        if direct_approach:
             from benchmark.backends.gsmini.environment import PlanningFailed
 
-            planner.attachment_manager.detach()
-            _attach_payload_for_planning(
-                env, planner, (*obstacles, target_name), read_collision_world,
-                object_name, include_table=True)
             direct_goal = _task_object_goal(env, task, target_name)
             direct_position = direct_goal.position.clone()
             direct_position[:, 2] += 0.05
@@ -1273,13 +1013,15 @@ def run(app, seed: int, output: Path, task_id: int = 0, *,
             transfer, _ = _bore_staging_pose(env, goal, object_goal, target_name)
         else:
             transfer_quaternion = (object_goal.quaternion
-                                   if (task_id in (48, 52) or
+                                   if (expert_family in ("tactile_reorientation", "tactile_threading") or
                                        ("expected_object_local_quat" in goal and not in_hand
                                         and not angled_insertion))
                                    else scene["object"].data.root_quat_w)
             above = object_goal.position.clone()
-            above[:, 2] += (goal["thread_engagement_range"][1] if gsmini_threading else
-                            0.15 if task_id == 52 else (0.05 if in_hand or shortcut_transfer else 0.10))
+            if gsmini_threading:
+                above[:, 2] += goal["thread_engagement_range"][1]
+            else:
+                above[:, 2] += 0.05 if in_hand or shortcut_transfer else 0.10
             transfer = Pose(above, transfer_quaternion)
         if shortcut_transfer:
             transfer = Pose(transfer.position, object_goal.quaternion)
@@ -1300,42 +1042,30 @@ def run(app, seed: int, output: Path, task_id: int = 0, *,
                 if attempt == 2:
                     raise RuntimeError("Could not align the held object above its target")
                 _move_object_pose(env, app, planner, action, transfer, "target_align")
-        if task_id == 52:
-            # Align to the authored socket axis, rather than preserving transfer tilt.
-            initial_quaternion = object_goal.quaternion.clone()
-
-        if in_hand:
-            planner.attachment_manager.detach()
-            _attach_payload_for_planning(
-                env, planner, obstacles, read_collision_world, object_name,
-                excluded_obstacle_names=(target_name,), include_table=True,
+        planner.attachment_manager.detach()
+        _attach_payload_for_planning(
+            env, planner, obstacles, read_collision_world, object_name,
+            excluded_obstacle_names=(target_name,))
+        if in_hand and "expected_object_local_quat" in goal and not shortcut_transfer:
+            _move_object_pose(
+                env, app, planner, action,
+                Pose(transfer.position, object_goal.quaternion), "target_align",
+                repeat_factor=1,
             )
-            if "expected_object_local_quat" in goal and not shortcut_transfer:
+            for attempt in range(3):
+                current = scene["object"].data.root_pos_w
+                radial = torch.linalg.vector_norm(
+                    current[:, :2] - transfer.position[:, :2], dim=-1).max().item()
+                print(f"[ALIGN] after rotation radial={radial:.4f}m", flush=True)
+                if radial <= min(0.003, goal["xy_threshold"]):
+                    break
+                if attempt == 2:
+                    raise RuntimeError("Could not recenter the held object after rotation")
                 _move_object_pose(
                     env, app, planner, action,
                     Pose(transfer.position, object_goal.quaternion), "target_align",
-                    repeat_factor=1,
+                    repeat_factor=3,
                 )
-                for attempt in range(3):
-                    current = scene["object"].data.root_pos_w
-                    radial = torch.linalg.vector_norm(
-                        current[:, :2] - transfer.position[:, :2], dim=-1).max().item()
-                    print(f"[ALIGN] after rotation radial={radial:.4f}m", flush=True)
-                    if radial <= min(0.003, goal["xy_threshold"]):
-                        break
-                    if attempt == 2:
-                        raise RuntimeError("Could not recenter the held object after rotation")
-                    _move_object_pose(
-                        env, app, planner, action,
-                        Pose(transfer.position, object_goal.quaternion), "target_align",
-                        repeat_factor=3,
-                    )
-        else:
-            planner.attachment_manager.detach()
-            _attach_payload_for_planning(
-                env, planner, obstacles, read_collision_world, object_name,
-                excluded_obstacle_names=(target_name,),
-            )
         env.inserting = True
         insertion_label = "angled_insertion" if angled_insertion else "insertion"
         insertion_options = {}
@@ -1356,12 +1086,14 @@ def run(app, seed: int, output: Path, task_id: int = 0, *,
                     stage_angle = Pose(
                         quaternion=scene["object"].data.root_quat_w).angular_distance(
                             Pose(quaternion=bore_stage_pose.quaternion)).item()
+                    if not math.isfinite(stage_radial) or not math.isfinite(stage_angle):
+                        raise RuntimeError("Non-finite held tube alignment above the inclined bore")
                     print(f"[BORE] staged radial={stage_radial:.4f}m, "
                           f"angle={stage_angle:.3f}rad", flush=True)
                     if stage_radial <= 0.003 and stage_angle <= 0.03:
                         break
                     if attempt == 2:
-                        raise RuntimeError("Could not align the held tube above the inclined bore")
+                        raise GoalNotReached("Could not align the held tube above the inclined bore")
                     _move_object_pose(env, app, planner, action, bore_stage_pose, "bore_align",
                                       **insertion_options)
                 planner.attachment_manager.detach()
@@ -1370,12 +1102,12 @@ def run(app, seed: int, output: Path, task_id: int = 0, *,
                     excluded_obstacle_names=(target_name,),
                 )
                 env.inserting = True
-            elif task_id == 52:
+            elif expert_family == "tactile_threading":
                 engage = object_goal.position.clone()
                 engage[:, 2] += goal["thread_engagement_range"][1]
-                engage_pose = Pose(engage, initial_quaternion)
+                engage_pose = Pose(engage, object_goal.quaternion)
                 for attempt in range(3):
-                    if not gsmini_threading or attempt:
+                    if attempt > 0:
                         _move_object_pose(env, app, planner, action, engage_pose, "insertion")
                     actual = Pose(scene["object"].data.root_pos_w,
                                   scene["object"].data.root_quat_w)
@@ -1395,24 +1127,23 @@ def run(app, seed: int, output: Path, task_id: int = 0, *,
             if gsmini_base0:
                 env.insertion_path_scale = 10.0
                 insertion_options["settle_seconds"] = env.step_dt
-                env.expert_success_monitor = TaskSuccessMonitor(
-                    env, task, suite=TABLETOP_IDENTITIES[tabletop_variant(task)][0], backend="gsmini",
-                    initial_quaternion=initial_quaternion)
-            if task_id == 52:
+                env.expert_success_monitor = TaskSuccessMonitor(env, task, suite=suite)
+            if expert_family == "tactile_threading":
                 from benchmark.tasks.dynamic.gsmini import _regrasp_threaded_bulb
 
                 def future_thread_goal(duration):
-                    return Pose(object_goal.position.clone(), initial_quaternion.clone())
+                    return Pose(object_goal.position.clone(), object_goal.quaternion.clone())
 
                 def regrasp_thread(angle):
                     env.inserting = False
                     try:
                         _regrasp_threaded_bulb(
                             env, app, action, future_thread_goal, angle,
+                            suite=suite, close_command=-1.0,
                             lift_speed=0.3, rewind_speed=3.5, max_joint_step=0.3,
                             rewind_max_joint_step=0.4,
                             joint_margin=0.05,
-                            reuse_stability=True, gripper_speed=10.0,
+                            gripper_speed=10.0,
                             radial_limit=goal["xy_threshold"],
                             tilt_limit=math.acos(goal["axis_alignment_threshold"]),
                         )
@@ -1420,45 +1151,36 @@ def run(app, seed: int, output: Path, task_id: int = 0, *,
                         env.inserting = True
 
                 def threaded_success():
-                    reached = _threaded_seated(env, task, initial_quaternion)
+                    reached = env.expert_success_monitor.geometry()["success"]
                     if reached:
                         _hold_current_arm_action(env, action)
                     return reached
 
-                thread_options = {"goal_for_duration": future_thread_goal,
-                                  "regrasp": regrasp_thread,
-                                  "tracking_horizon": 0.2,
-                                  "engaged_angular_speed": 2.5,
-                                  "rotation_lead_limit": 0.45,
-                                  "engaged_max_joint_step": 0.3,
-                                  "initial_max_joint_step": 0.3,
-                                  "contact_progress": True,
-                                  "success_check": threaded_success}
                 _execute_threaded_insertion(
                     env, app, planner, action, engage_pose, object_goal.position,
-                    initial_quaternion,
-                    angular_speed=2.5,
-                    **thread_options,
+                    object_goal.quaternion, goal_for_duration=future_thread_goal,
+                    regrasp=regrasp_thread, success_check=threaded_success, tracking_horizon=0.2,
+                    angular_speed=2.5, engaged_angular_speed=2.5, rotation_lead_limit=0.45,
+                    engaged_max_joint_step=0.3, initial_max_joint_step=0.3,
                 )
-            elif task_id in (48, 51) or angled_insertion:
+            elif expert_family in ("tactile_reorientation", "tactile_insertion") or angled_insertion:
                 # Replan in short moves so contact cannot push the held object
                 # sideways between the entry and seated pose.
                 start = scene["object"].data.root_pos_w.clone()
                 distance = torch.linalg.vector_norm(
                     object_goal.position - start, dim=-1).max().item()
-                segment_length = 0.01 if task_id == 51 else 0.04 if task_id == 48 else 0.02
+                segment_length = 0.01 if expert_family == "tactile_insertion" else 0.04 if expert_family == "tactile_reorientation" else 0.02
                 segments = max(1, math.ceil(distance / segment_length))
-                segment_options = dict(insertion_options, repeat_factor=(
-                    2 if not angled_insertion and task_id == 12 else
-                    insertion_options.get("repeat_factor", 1)))
+                segment_options = dict(insertion_options)
                 for index in range(1, segments + 1):
                     pose = Pose(start + (object_goal.position - start) * (index / segments),
                                 object_goal.quaternion)
-                    if task_id in (48, 51):
+                    if expert_family in ("tactile_reorientation", "tactile_insertion"):
                         segment_options["settle_seconds"] = (
-                            0.2 if task_id == 51 and index < segments else 0.0)
-                    _move_object_pose(env, app, planner, action, pose, insertion_label,
-                                      **segment_options)
+                            0.2 if expert_family == "tactile_insertion" and index < segments else 0.0)
+                    with _precise_bore_planning(planner) if angled_insertion else nullcontext():
+                        _move_object_pose(env, app, planner, action, pose, insertion_label,
+                                          **segment_options)
             else:
                 _move_object_pose(env, app, planner, action, object_goal, insertion_label,
                                   **insertion_options)
@@ -1472,34 +1194,31 @@ def run(app, seed: int, output: Path, task_id: int = 0, *,
                                   **insertion_options)
             if adaptive_insertion:
                 settle_object(env, app, action,
-                              max_seconds=1.5 if task_id == 51 else 1.0, require_drop=False)
+                              max_seconds=1.5 if expert_family == "tactile_insertion" else 1.0, require_drop=False)
         finally:
             env.inserting = False
-        if task_id in (51, 52):
-            if not adaptive_insertion:
-                hold(env, app, action, 0.5)
-            report_object_motion("held at insertion endpoint")
+        if gsmini_threading:
+            hold(env, app, action, 0.5)
         if angled_insertion:
+            if not gsmini_base0:
+                env.expert_success_monitor = TaskSuccessMonitor(env, task, suite=suite)
             result = verify_task_success(
-                env, app, action, task, suite=TABLETOP_IDENTITIES[tabletop_variant(task)][0], backend="gsmini",
-                initial_quaternion=initial_quaternion)
+                env, app, action, task, suite=suite)
             xy, dz = result["xy_error_m"], result["axial_error_m"]
-            _finish_episode(env, output, staged)
             print(f"[SUCCESS] {suite}:{public_task_id} physically held in the target; "
                   f"xy={xy:.4f}m dz={dz:.4f}m; saved {output}", flush=True)
             return
-        action[:, -1] = 1.0
         env.grasp_reference = None
-        if (adaptive_insertion or gsmini_threading
-                or (expert_family == 'key')):
+        if monitor_after_release:
             _open_gripper(env, app, action, require_fully_open=False)
-            env.expert_success_monitor = TaskSuccessMonitor(
-                env, task, suite=TABLETOP_IDENTITIES[tabletop_variant(task)][0], backend="gsmini",
-                initial_quaternion=initial_quaternion)
+            if gsmini_threading:
+                # The next sample starts the post-release window with the full turn history.
+                env.expert_success_monitor.stable_steps = 0
+            else:
+                env.expert_success_monitor = TaskSuccessMonitor(env, task, suite=suite)
         else:
+            action[:, -1] = 1.0
             hold(env, app, action, 0.5)
-        if task_id in (51, 52):
-            report_object_motion("released before retreat")
         planner.attachment_manager.detach()
         update_collision_world(planner, read_collision_world(
             env, _retreat_collision_objects(obstacles, target_name, object_name)))
@@ -1507,14 +1226,12 @@ def run(app, seed: int, output: Path, task_id: int = 0, *,
         retreat[:, 2] += 0.10
         _move(env, app, planner, action, retreat, "retreat",
               allow_gripper_contact=False)
-        if task_id in (51, 52):
-            report_object_motion("after retreat")
-        if task_id not in (12, 24):
+        if task["episode_config"]["post_release_settle"]:
             settle_object(env, app, action, max_seconds=5.0, require_drop=False)
+        if not monitor_after_release:
+            env.expert_success_monitor = TaskSuccessMonitor(env, task, suite=suite)
         result = verify_task_success(
-            env, app, action, task, suite=TABLETOP_IDENTITIES[tabletop_variant(task)][0], backend="gsmini",
-            initial_quaternion=initial_quaternion)
+            env, app, action, task, suite=suite)
         xy, dz = result["xy_error_m"], result["axial_error_m"]
-        _finish_episode(env, output, staged)
         print(f"[SUCCESS] {suite}:{public_task_id} physical insertion xy={xy:.4f}m "
               f"dz={dz:.4f}m; saved {output}", flush=True)

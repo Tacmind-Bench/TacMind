@@ -6,35 +6,34 @@ from pathlib import Path
 import shutil
 from types import SimpleNamespace
 
+from policy.adapters import on_main_process
 from policy.checkpoint import bind_checkpoint
 from policy.tacmind0.data import export_jsonl
 from policy.tacmind0.experiment import build_experiment
-from policy.tacmind0.representation import require_weights, write_contract
+from policy.tacmind0.representation import (
+    require_training_checkpoints,
+    require_weights,
+    write_contract,
+)
 
 
 def train_policy(cfg, manifest, data, tactile):
     from transformers import TrainerCallback
 
-    require_weights(tactile)
-    base = Path(cfg["pretrained_path"])
-    base_config = base / "config.json"
-    if base_config.is_file() and json.loads(base_config.read_text()).get("tactile_config") is not None:
-        require_weights(base)
-    resumes = [path for path in (Path(cfg["output_dir"]) / "policy").glob("checkpoint-*")
-               if path.is_dir() and path.name.removeprefix("checkpoint-").isdigit()]
-    if resumes:
-        require_weights(max(resumes, key=lambda path: int(path.name.removeprefix("checkpoint-"))))
+    checkpoint = require_training_checkpoints(
+        cfg["pretrained_path"], Path(cfg["output_dir"]) / "policy"
+    )
+    if checkpoint is None:
+        if tactile is not None:
+            require_weights(tactile)
+        else:
+            require_weights(cfg["model"]["world_weights"])
+            require_weights(cfg["model"]["resources"])
     exp = build_experiment(cfg, data=data, tactile=tactile)
-    # Compute statistics using the same relative-action transform as the trainer.
-    exp._prepare_training_contract()
-    if not Path(exp.data_config.norm_file).is_file():
-        exp.data_config.compute_norm_stats(
-            cfg["chunk_size"], num_workers=cfg["num_workers"]
-        )
 
     def bind(path):
         shutil.copy2(
-            exp.data_config.norm_stats_path(cfg["chunk_size"]), path / "norm_stats.json"
+            exp.data_config.norm_stats_path(exp.model_config.chunk_size), path / "norm_stats.json"
         )
         exp.processor.save_pretrained(path)
         bind_checkpoint(path, cfg, manifest)
@@ -44,16 +43,12 @@ def train_policy(cfg, manifest, data, tactile):
             if state.is_world_process_zero:
                 bind(Path(args.output_dir) / f"checkpoint-{state.global_step}")
 
-    initialize = exp._initialize_train
-
-    def initialize_bound():
-        initialize()
-        exp.trainer.add_callback(BindingCallback())
-
-    exp._initialize_train = initialize_bound
-    exp.train()
+    exp.train(
+        callbacks=(BindingCallback(),), resume_from_checkpoint=checkpoint,
+        normalization_workers=cfg["num_workers"],
+    )
     result = Path(exp.trainer_config.output_dir)
-    bind(result)
+    on_main_process(lambda: bind(result))
     return result
 
 
@@ -81,8 +76,6 @@ def train_tactile(cfg, data):
         sigreg_weight=model["sigreg_weight"],
         train_scope=model["train_scope"],
         freeze_batchnorm=True,
-        validation_fraction=model["validation_fraction"],
-        validation_batches=model["validation_batches"],
         seed=cfg["seed"],
         device=cfg.get("device", "cuda:0"),
     )
@@ -137,20 +130,22 @@ def train(cfg, manifest):
     set_seed(cfg["seed"])
     os.environ.setdefault("WORLD_SIZE", "1")
     stage = model["stage"]
-    data = export_jsonl(cfg, manifest)
+    on_main_process(lambda: export_jsonl(cfg, manifest))
+    data = Path(cfg["output_dir"]) / "tacmind0_data"
     results = {}
 
     def record(name, path):
         results[name] = str(path)
-        (Path(cfg["output_dir"]) / "stages.json").write_text(
-            json.dumps(results, indent=2)
-        )
+        on_main_process(lambda: (Path(cfg["output_dir"]) / "stages.json").write_text(
+            json.dumps(results, indent=2)))
 
     if stage in ("all", "tactile"):
         tactile = train_tactile(cfg, data)
         record("tactile", tactile)
     else:
-        tactile = Path(model["tactile_checkpoint"])
+        tactile = Path(model["tactile_checkpoint"]) if model.get("tactile_checkpoint") else None
+        if stage == "frs" and tactile is None:
+            raise ValueError("Tac-FRS requires model.tactile_checkpoint for its world model")
 
     policy = None
     if stage in ("all", "policy"):

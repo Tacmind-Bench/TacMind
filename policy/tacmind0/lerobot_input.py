@@ -4,33 +4,42 @@ from pathlib import Path
 
 import numpy as np
 
+from benchmark.io import file_sha256
+from policy.data import native_state
+from policy.lerobot_images import LeRobotImages
+from policy.tacmind0.representation import VIEWS, require_dataset
+
 
 def export_index(root, destination):
     """Export native JSONL action records; visual payloads remain in LeRobot."""
     import pyarrow.parquet as pq
-    from policy.tacmind0.data import native_state
-    from policy.tacmind0.representation import require_dataset
 
     root, destination = Path(root), Path(destination)
-    require_dataset(root)
+    lineage = require_dataset(root, require_lineage=True)
+    episodes = lineage["episodes"]
+    if not episodes:
+        raise ValueError(f"No training episode metadata in {root}")
     tasks = pq.read_table(root / "meta/tasks.parquet").to_pandas()
     task_names = dict(zip(tasks["task_index"].astype(int), tasks.index))
     destination.mkdir(parents=True, exist_ok=False)
     count = 0
     episode = -1
+    episode_end = 0
     stream = None
+    columns = ["episode_index", "task_index", "observation.state", "action"]
     try:
         for file in sorted((root / "data").rglob("*.parquet")):
             parquet = pq.ParquetFile(file)
-            columns = ["episode_index", "task_index",
-                       "observation.state", "action"]
             for batch in parquet.iter_batches(batch_size=2048, columns=columns):
                 for row in batch.to_pylist():
                     current = int(row["episode_index"])
                     if current != episode:
+                        if current != episode + 1 or current >= len(episodes) or count != episode_end:
+                            raise ValueError(f"LeRobot frames do not match episode metadata in {root}")
                         if stream is not None:
                             stream.close()
                         episode = current
+                        episode_end += episodes[episode]["frames"]
                         stream = (destination / f"episode_{episode:06d}.jsonl").open("w")
                     state = np.asarray(row["observation.state"], dtype=np.float32)
                     action = np.asarray(row["action"], dtype=np.float32)
@@ -42,38 +51,62 @@ def export_index(root, destination):
     finally:
         if stream is not None:
             stream.close()
+    if episode != len(episodes) - 1 or count != episode_end:
+        raise ValueError(f"LeRobot frames do not match episode metadata in {root}")
     return count
 
 
-def install(root):
-    """Connect TacMind-0's independent transforms to LeRobot image payloads."""
-    from policy.lerobot_images import LeRobotImages
-    from policy.tacmind0.representation import require_dataset
+class LeRobotCurrentImages:
+    def __init__(self, root):
+        self.reader = LeRobotImages(root)
 
-    require_dataset(root)
-    import tacmind0.policy.config as config
-    from tacmind0.tactile.preprocessing import history_indices, prepare_history
+    def __call__(self, data):
+        data["images"] = self.reader.get(
+            int(data["lerobot_index"]), ("agentview", "wristview")
+        )
+        return data
 
-    class LoadImages:
-        def __init__(self, image_keys, image_dir, **kwargs):
+
+class LeRobotTactileHistory:
+    def __init__(self, root, cache_size, tactile_cache=None):
+        self.frames = None
+        if tactile_cache is None:
+            from tacmind0.tactile.preprocessing import PreparedMarkerCache
+
             self.reader = LeRobotImages(root)
+            self.prepared = PreparedMarkerCache(cache_size)
+        else:
+            from policy.tacmind0.tactile_cache import CachedTactileFrames
 
-        def __call__(self, data):
-            data["images"] = self.reader.get(int(data["lerobot_index"]), ("agentview", "wristview"))
-            return data
+            self.frames = CachedTactileFrames(tactile_cache, root)
 
-    class LoadTactileHistory:
-        def __init__(self, image_dir, cache_size=256):
-            self.reader = LeRobotImages(root)
+    def __call__(self, data):
+        from tacmind0.tactile.preprocessing import history_indices
 
-        def __call__(self, data):
-            frames = []
-            for i in history_indices(data["meta_data"]["frame_index"]):
-                index = json.loads(data["raw_lines"][i])["lerobot_index"]
-                frames.append(self.reader.get(index, ("deformation_left", "deformation_right")))
-            left, right = zip(*frames)
-            data["tactile_pixel_values"] = prepare_history(left, right).unsqueeze(0)
-            return data
+        indices = [
+            json.loads(data["raw_lines"][index])["lerobot_index"]
+            for index in history_indices(data["meta_data"]["frame_index"])
+        ]
+        if self.frames is None:
+            history = self.prepared.stack_history(
+                indices, lambda index: self.reader.get(index, VIEWS)
+            )
+        else:
+            history = self.frames.history(indices)
+        data["tactile_pixel_values"] = history.unsqueeze(0)
+        return data
 
-    config.LoadImages = LoadImages
-    config.LoadTactileHistory = LoadTactileHistory
+
+def make_image_transforms(root, cache_size, *, lineage, tactile_cache=None):
+    """Build per-dataset tactile and camera transforms."""
+    camera_root = Path(lineage.get("camera_root", root))
+    if (
+        camera_root != Path(root)
+        and file_sha256(camera_root / "tacmind_lineage.json")
+        != lineage["camera_lineage_sha256"]
+    ):
+        raise ValueError("Camera companion lineage changed")
+    return (
+        LeRobotTactileHistory(root, cache_size, tactile_cache),
+        LeRobotCurrentImages(camera_root),
+    )

@@ -431,7 +431,7 @@ Training logs will include data loading, model initialization, loss values, and 
 
 ## DM05 SFT with Demo and Custom Data
 
-Start by running a complete DM05 SFT workflow with the built-in demo data and `playground/dm05_sft_demo.py`. After you are familiar with the data format, normalization statistics, training, inference, and service validation flow, replace the demo dataset with your own robot data for SFT. See [DM05 SFT and Validation Guide](docs/en/dm05_finetuning.md). For DM05-MEM demo SFT, use `playground/dm05_mem_sft_demo.py` and see the [DM05-MEM SFT and Validation Guide](docs/en/dm05_mem_sft.md).
+Start with the optional upstream demo data and `playground/dm05_sft_demo.py`. The [DM05 SFT and Validation Guide](docs/en/dm05_finetuning.md) covers downloading the data, training, and validating inference before switching to your own dataset. For DM05-MEM, use `playground/dm05_mem_sft_demo.py` and follow the [DM05-MEM SFT and Validation Guide](docs/en/dm05_mem_sft.md).
 
 ## Benchmark Fine-Tuning Reference
 

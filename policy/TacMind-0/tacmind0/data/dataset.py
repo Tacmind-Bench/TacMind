@@ -7,6 +7,7 @@ from pathlib import Path
 import orjson
 from torch.utils.data import Dataset
 
+from .episodes import episode_files
 from .sample_index import EpisodeSampleIndex
 
 _EPISODE_CACHE_BYTES = 16 * 1024 * 1024
@@ -21,19 +22,16 @@ class TacMind0Dataset(Dataset):
     ):
         self.transforms = transforms
         self.dataset_meta = {} if dataset_meta is None else dataset_meta
-        root = Path(jsonl_dir).resolve()
-        files = sorted(root.rglob("*.jsonl"))
-        if not files:
-            raise FileNotFoundError(f"No episode JSONL files in {root}")
+        files = episode_files(jsonl_dir)
         # Scan the selected tree: copied caches may contain stale paths/counts.
         counts = []
         for path in files:
-            with path.open() as handle:
+            with open(path) as handle:
                 count = sum(bool(line.strip()) for line in handle)
             if count < 2:
                 raise ValueError(f"Episode must contain at least two frames: {path}")
             counts.append(count)
-        self.id_to_jsonl = dict(enumerate(map(str, files)))
+        self.id_to_jsonl = dict(enumerate(files))
         self.sample_index = EpisodeSampleIndex(enumerate(counts))
         self._episode_cache = OrderedDict()
         self._episode_cache_bytes = 0

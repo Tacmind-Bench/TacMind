@@ -7,8 +7,6 @@ concatenated onto the action encoder / AdaLN (``vision_context=action``).
 
 from __future__ import annotations
 
-import logging
-import os
 from contextlib import nullcontext
 from typing import Any
 
@@ -19,44 +17,12 @@ from torch.nn import functional as F
 from tacmind0.tactile.lewm.dinov3 import (
     IMAGENET_MEAN,
     IMAGENET_STD,
-    cls_hidden_size,
     encode_cls,
-    extract_cls,
     freeze_module,
-    load_frozen_dinov3,
-    resolve_dinov3_path,
 )
 
 DEFAULT_EMBED_DIM = 192
 VISION_CENTER_MOMENTUM = 0.1
-# Older checkpoints omit these buffers; their initial values are safe when drop=0.
-LEGACY_OPTIONAL_STATE_KEYS = frozenset(
-    {
-        "vision_mean",
-        "missing_tokens.vision_null",
-        "missing_tokens.action_null",
-    }
-)
-
-
-def load_compatible_state_dict(module: nn.Module, state_dict: dict[str, Any]) -> list[str]:
-    """Load a DualEncoderJEPA checkpoint, allowing optional dropout/centering state."""
-    incompatible = module.load_state_dict(state_dict, strict=False)
-    extra_missing = [
-        key
-        for key in incompatible.missing_keys
-        if key not in LEGACY_OPTIONAL_STATE_KEYS
-    ]
-    if extra_missing:
-        raise RuntimeError(
-            "checkpoint is missing unexpected keys: " + ", ".join(extra_missing)
-        )
-    if incompatible.unexpected_keys:
-        raise RuntimeError(
-            "checkpoint has unexpected keys: "
-            + ", ".join(incompatible.unexpected_keys)
-        )
-    return list(incompatible.missing_keys)
 
 
 def _as_batched_image(image: Any) -> tuple[torch.Tensor, bool]:
@@ -125,7 +91,6 @@ VISION_PRECISION_ALIASES = {
     "float32": "fp32",
     "32": "fp32",
 }
-VISION_COMPILE_MODES = ("default", "reduce-overhead", "max-autotune")
 TACTILE_STREAM_COMPILE_MODES = ("default",)
 VISION_HISTORY_ALIASES = {
     "all": "all",
@@ -373,16 +338,6 @@ def parse_vision_precision(value: str | None) -> str:
     return VISION_PRECISION_ALIASES[key]
 
 
-def parse_vision_compile_mode(value: str | None) -> str:
-    """Validate the optional torch.compile mode for frozen camera DINO."""
-    key = "reduce-overhead" if value is None else str(value).strip().lower()
-    if key not in VISION_COMPILE_MODES:
-        raise ValueError(
-            f"vision_compile_mode must be one of {VISION_COMPILE_MODES}, got {value!r}"
-        )
-    return key
-
-
 def parse_tactile_stream_compile_mode(value: str | None) -> str:
     """Validate the safe compiled tactile streaming mode."""
     key = "default" if value is None else str(value).strip().lower()
@@ -515,11 +470,7 @@ def parse_vision_force_gate(value: bool | str | None) -> bool:
 
 
 def parse_on_off(value: bool | str | int | None, *, name: str) -> bool:
-    if value is None or value is False:
-        return False
-    if value is True:
-        return True
-    if isinstance(value, bool):
+    if value is None or isinstance(value, bool):
         return bool(value)
     key = str(value).strip().lower()
     if key in ("true", "on", "1"):
@@ -527,27 +478,6 @@ def parse_on_off(value: bool | str | int | None, *, name: str) -> bool:
     if key in ("false", "off", "none", "0"):
         return False
     raise ValueError(f"{name} must be true or false, got {value!r}")
-
-
-def align_cells_to_pred(
-    cells: Any, pred_emb: torch.Tensor, n_preds: int
-) -> torch.Tensor:
-    """Drop the first ``n_preds`` mosaic-cell frames to match ``pred_emb``."""
-    tensor = torch.as_tensor(cells)
-    tensor = tensor.to(device=pred_emb.device, dtype=pred_emb.dtype)
-    if tensor.size(0) != pred_emb.size(0):
-        raise ValueError(
-            f"cells batch {int(tensor.size(0))} != pred {int(pred_emb.size(0))}"
-        )
-    start = max(int(n_preds), 0)
-    if tensor.size(1) == pred_emb.size(1) + start:
-        return tensor[:, start:]
-    if tensor.size(1) == pred_emb.size(1):
-        return tensor
-    raise ValueError(
-        f"cells length {int(tensor.size(1))} != pred steps "
-        f"{int(pred_emb.size(1))} (n_preds={n_preds})"
-    )
 
 
 def parse_force_pred(value: bool | str | None) -> bool:
@@ -561,26 +491,6 @@ def parse_force_pred(value: bool | str | None) -> bool:
     if key in ("false", "off", "none", "0"):
         return False
     raise ValueError(f"force_pred must be true or false, got {value!r}")
-
-
-def align_force_to_pred(
-    force: Any, pred_emb: torch.Tensor, n_preds: int
-) -> torch.Tensor:
-    """Match JEPA pred steps: drop the first ``n_preds`` force frames."""
-    wrench = force_bt6(force).to(device=pred_emb.device, dtype=pred_emb.dtype)
-    start = max(int(n_preds), 0)
-    if wrench.size(0) != pred_emb.size(0):
-        raise ValueError(
-            f"force batch {int(wrench.size(0))} != pred {int(pred_emb.size(0))}"
-        )
-    if wrench.size(1) == pred_emb.size(1) + start:
-        return wrench[:, start:]
-    if wrench.size(1) == pred_emb.size(1):
-        return wrench
-    raise ValueError(
-        f"force length {int(wrench.size(1))} != pred steps "
-        f"{int(pred_emb.size(1))} (n_preds={n_preds})"
-    )
 
 
 def crop_mosaic_nchw(frames: torch.Tensor, layout: str) -> torch.Tensor:
@@ -615,72 +525,6 @@ def crop_mosaic_nchw(frames: torch.Tensor, layout: str) -> torch.Tensor:
 CURRENT_RECON_CELL = 16
 
 
-def current_lr_cells_nchw(
-    frames: torch.Tensor, layout: str = "full"
-) -> torch.Tensor:
-    """Return current L7 and R7 cells as ``(..., 2, C, cell_h, cell_w)``.
-
-    ``layout`` must match ``MosaicBgrToFloat``: after ``current_lr`` / ``last_row``
-    crop the tensor is no longer a 4x4, so slicing the old L7|R7 window is wrong.
-    """
-    chosen = parse_mosaic_layout(layout)
-    tensor = torch.as_tensor(frames)
-    if tensor.ndim == 3:
-        tensor = tensor.unsqueeze(0)
-    if tensor.ndim not in (4, 5):
-        raise ValueError(
-            f"expected mosaic (B, C, H, W) or (B, T, C, H, W), got {tuple(tensor.shape)}"
-        )
-    height, width = int(tensor.shape[-2]), int(tensor.shape[-1])
-    if chosen == "current_lr":
-        if width % 2 != 0:
-            raise ValueError(f"current_lr mosaic width must be even, got {width}")
-        mid = width // 2
-        left = tensor[..., :, :mid]
-        right = tensor[..., :, mid:]
-        return torch.stack((left, right), dim=-4)
-    if chosen == "last_row":
-        if width % MOSAIC_GRID != 0:
-            raise ValueError(
-                f"last_row mosaic width must divide {MOSAIC_GRID}, got {width}"
-            )
-        col_w = width // MOSAIC_GRID
-        left = tensor[..., :, 1 * col_w : 2 * col_w]
-        right = tensor[..., :, 3 * col_w : 4 * col_w]
-        return torch.stack((left, right), dim=-4)
-    if height % MOSAIC_GRID != 0 or width % MOSAIC_GRID != 0:
-        raise ValueError(
-            f"current cells expect a {MOSAIC_GRID}x{MOSAIC_GRID} grid, got {height}x{width}"
-        )
-    cell_h, cell_w = height // MOSAIC_GRID, width // MOSAIC_GRID
-    left = tensor[..., 3 * cell_h : 4 * cell_h, 1 * cell_w : 2 * cell_w]
-    right = tensor[..., 3 * cell_h : 4 * cell_h, 3 * cell_w : 4 * cell_w]
-    return torch.stack((left, right), dim=-4)
-
-
-def current_pad_temporal_energy(
-    pixels: torch.Tensor, layout: str = "full"
-) -> torch.Tensor:
-    """Per-step L2 of current L7|R7 change. Shape ``(B, T)``.
-
-    Empty gel barely moves; marker/contact motion is large. This is a soft
-    tactile weight, not a binary contact mask.
-    """
-    tensor = torch.as_tensor(pixels).float()
-    if tensor.ndim == 4:
-        tensor = tensor.unsqueeze(1)
-    cells = current_lr_cells_nchw(tensor, layout=layout)
-    flat = cells.flatten(start_dim=2)
-    time = int(flat.size(1))
-    energy = flat.new_zeros(flat.size(0), time)
-    if time < 2:
-        return energy
-    delta = (flat[:, 1:] - flat[:, :-1]).pow(2).mean(dim=-1)
-    energy[:, 1:] = delta
-    energy[:, 0] = delta[:, 0]
-    return energy
-
-
 def _gel_cell_head(embed_dim: int) -> nn.Sequential:
     cell = CURRENT_RECON_CELL
     return nn.Sequential(
@@ -697,22 +541,6 @@ def _decode_gel_cells(head: nn.Module, emb: Any) -> torch.Tensor:
     cell = CURRENT_RECON_CELL
     flat = torch.sigmoid(head(tensor))
     return flat.reshape(tensor.size(0), tensor.size(1), 2, 3, cell, cell)
-
-
-def current_cell_targets(
-    pixels: torch.Tensor,
-    size: int = CURRENT_RECON_CELL,
-    layout: str = "full",
-) -> torch.Tensor:
-    """Downsampled current L7|R7 in ``[0, 1]``, shape ``(B, T, 2, 3, S, S)``."""
-    tensor = torch.as_tensor(pixels).float()
-    if tensor.ndim == 4:
-        tensor = tensor.unsqueeze(1)
-    cells = current_lr_cells_nchw(tensor, layout=layout)
-    batch, time, sides, channels, height, width = cells.shape
-    flat = cells.reshape(batch * time * sides, channels, height, width)
-    small = F.interpolate(flat, size=(int(size), int(size)), mode="bilinear", align_corners=False)
-    return small.reshape(batch, time, sides, channels, int(size), int(size))
 
 
 def resize_mosaic_nchw(frames: torch.Tensor, img_size: int) -> torch.Tensor:
@@ -886,11 +714,9 @@ class DualEncoderJEPA(nn.Module):
         projector: nn.Module | None = None,
         pred_proj: nn.Module | None = None,
         *,
-        vision_encoder: nn.Module | None = None,
-        dinov3_path: str | None = None,
+        vision_encoder: nn.Module,
         embed_dim: int = DEFAULT_EMBED_DIM,
         img_size: int = 224,
-        allow_hf_download: bool = False,
         jepa: nn.Module | None = None,
         mosaic_posemb: bool | str = False,
         mosaic_cell_mask_ratio: float | int | str | None = 0.0,
@@ -912,8 +738,6 @@ class DualEncoderJEPA(nn.Module):
         vision_center: bool | str = False,
         vision_history: bool | str = "all",
         vision_precision: str | None = "bf16",
-        vision_compile: bool | str = False,
-        vision_compile_mode: str = "reduce-overhead",
         tactile_encoder_trainable: bool = True,
         history_size: int = 3,
         patch_size: int = 14,
@@ -1125,8 +949,6 @@ class DualEncoderJEPA(nn.Module):
         self.vision_center = parse_on_off(vision_center, name="vision_center")
         self.vision_history = parse_vision_history(vision_history)
         self.vision_precision = parse_vision_precision(vision_precision)
-        self.vision_compile = parse_on_off(vision_compile, name="vision_compile")
-        self.vision_compile_mode = parse_vision_compile_mode(vision_compile_mode)
         self.history_size = max(int(history_size), 1)
         self.vision_views = parse_vision_views(vision_views)
         self.mosaic_layout = parse_mosaic_layout(mosaic_layout)
@@ -1160,27 +982,8 @@ class DualEncoderJEPA(nn.Module):
         self.embed_dim = int(embed_dim)
         self.img_size = int(img_size)
         self.register_buffer("vision_mean", torch.zeros(1, 1, self.embed_dim))
-        if vision_encoder is None:
-            path = resolve_dinov3_path(dinov3_path) or resolve_dinov3_path(
-                os.environ.get("DINOV3_PATH")
-            )
-            if not path:
-                raise ValueError(
-                    "DualEncoderJEPA needs a frozen DINOv3: set DINOV3_PATH to a "
-                    "local HuggingFace directory, pass dinov3_path=, or pass "
-                    "vision_encoder="
-                )
-            vision_encoder = load_frozen_dinov3(
-                path, allow_hf_download=bool(allow_hf_download)
-            )
-        else:
-            vision_encoder = freeze_module(vision_encoder)
-        self.vision_encoder = vision_encoder
-        self._compiled_vision_forward: Any | None = None
-        self._vision_compile_failed = False
-        self._vision_compile_logger = logging.getLogger(__name__)
-        dino_dim = cls_hidden_size(self.vision_encoder)
-        self.vision_proj = nn.Linear(dino_dim, self.embed_dim)
+        self.vision_encoder = freeze_module(vision_encoder)
+        self.vision_proj = nn.Linear(vision_encoder.config.hidden_size, self.embed_dim)
         n_views = len(self.vision_views)
         if self.vision_fuse == "concat" and n_views > 1:
             self.vision_fuse_proj = nn.Linear(self.embed_dim * n_views, self.embed_dim)
@@ -1692,10 +1495,7 @@ class DualEncoderJEPA(nn.Module):
             else nullcontext()
         )
         with torch.no_grad(), autocast:
-            if self.vision_compile:
-                cls = self._encode_compiled_vision(stacked)
-            else:
-                cls = encode_cls(self.vision_encoder, stacked)
+            cls = encode_cls(self.vision_encoder, stacked)
         projection_dtype = self.vision_proj.weight.dtype
         projected = self.vision_proj(cls.detach().to(dtype=projection_dtype))
         n_views = len(flats)
@@ -1712,34 +1512,6 @@ class DualEncoderJEPA(nn.Module):
         full = fused.new_zeros(batch, window, fused.size(-1))
         full[:, current_index] = fused[:, 0]
         return full
-
-    def _encode_compiled_vision(self, stacked: torch.Tensor) -> torch.Tensor:
-        """Run frozen camera DINO through an optional non-stateful compiler."""
-        compiler = getattr(torch, "compile", None)
-        if compiler is None:
-            raise RuntimeError("vision_compile=true requires torch.compile")
-        if self._compiled_vision_forward is None and not self._vision_compile_failed:
-            self._compiled_vision_forward = compiler(
-                self.vision_encoder.forward,
-                mode=self.vision_compile_mode,
-                fullgraph=False,
-                dynamic=False,
-            )
-        try:
-            output = self._compiled_vision_forward(
-                pixel_values=stacked, interpolate_pos_encoding=True
-            )
-            return extract_cls(output)
-        except Exception:
-            if self._vision_compile_failed:
-                raise
-            self._vision_compile_failed = True
-            self._compiled_vision_forward = None
-            self._vision_compile_logger.warning(
-                "torch.compile camera DINO failed; falling back to eager forward",
-                exc_info=True,
-            )
-            return encode_cls(self.vision_encoder, stacked)
 
     def _vision_context(self, emb: torch.Tensor) -> torch.Tensor:
         if self._vision_emb is None:

@@ -118,34 +118,18 @@ class N0VTLAConfig(Pi0Config):
     use_prefix_cache: bool = False
 
     def load_pytorch(self, train_config, weight_path: str):
-        """Serve/eval load path: build N0VTLAPolicy and load the trained weights.
+        """Restore the complete trained N0-VTLA model for inference."""
+        from safetensors.torch import load_model
 
-        Overrides BaseModelConfig.load_pytorch so the predictor submodules are instantiated and
-        populated on serve/eval (create_trained_policy does not run the train-script
-        monkey-patch); see the comment below for why the base hardcoded-PI0Pytorch path fails.
-        """
-        # Base BaseModelConfig.load_pytorch (models/model.py:286) hardcodes PI0Pytorch, which
-        # for a predictor checkpoint would silently leave the predictor submodules unloaded on the
-        # serve/eval path (create_trained_policy does NOT run the train-script monkey-patch).
-        # Build the predictor class here so serve/eval load the trained predictor weights.
-        import safetensors.torch as _st
-
-        model = N0VTLAPolicy(config=train_config.model)
-        missing, unexpected = _st.load_model(model, weight_path, strict=False)
-        if missing or unexpected:
-            import logging
-
-            logging.info(f"Loaded N0VTLAPolicy ckpt with missing={missing}, unexpected={unexpected}")
+        model = N0VTLAPolicy(config=self)
+        load_model(model, weight_path, strict=True)
         return model
 
 
 # ---------------------------------------------------------------------------
 # Model
 # ---------------------------------------------------------------------------
-# The tactile predictor submodule used to be called ``tactile_prior``, so its parameters were
-# stored under "tactile_prior.*". Checkpoints written back then are still valid weights, and the
-# loaders run with strict=False, which would silently leave the renamed submodule randomly
-# initialized. Rewriting the keys as they come in keeps those checkpoints loadable.
+# Initial weights saved before the tactile predictor rename use the tactile_prior prefix.
 _LEGACY_KEY_PREFIXES = (("tactile_prior.", "tactile_predictor."),)
 
 

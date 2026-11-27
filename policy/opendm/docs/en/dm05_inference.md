@@ -259,7 +259,7 @@ the [DM05-MEM SFT and Validation Guide](dm05_mem_sft.md).
 ### Demo or Custom SFT
 
 Use the checkpoint produced by training and keep all data-dependent settings
-consistent with that run. For the built-in demo configuration:
+consistent with that run. For the [upstream demo configuration](dm05_finetuning.md#2-understand-the-demo-sft-entry):
 
 ```bash
 script/dm05_launcher.sh \

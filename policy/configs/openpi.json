@@ -6,13 +6,20 @@
   },
   "output_dir": "data/runs/precision0_openpi",
   "runtime_python": "/path/to/envs/openpi/bin/python",
-  "steps": 30000,
-  "batch_size": 256,
-  "chunk_size": 10,
-  "seed": 42,
-  "save_freq": 1000,
-  "num_workers": 2,
+  "steps": 100000,
+  "batch_size": 32,
+  "chunk_size": 50,
+  "seed": 19,
+  "save_freq": 10000,
+  "num_workers": 4,
   "learning_rate": 5e-05,
-  "model": {},
-  "pretrained_path": "/path/to/checkpoints/openpi"
+  "model": {
+    "pi05": true,
+    "discrete_state_input": true
+  },
+  "pretrained_path": "/path/to/checkpoints/openpi",
+  "n_action_steps": 10,
+  "joint_action_mode": "relative",
+  "action_space": "joint",
+  "gpus": 8
 }

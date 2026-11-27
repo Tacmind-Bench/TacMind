@@ -9,10 +9,19 @@
   "steps": 100000,
   "batch_size": 4,
   "chunk_size": 50,
-  "seed": 42,
-  "save_freq": 5000,
+  "seed": 19,
+  "save_freq": 10000,
   "num_workers": 4,
   "learning_rate": 2.5e-05,
-  "model": {},
-  "pretrained_path": "/path/to/checkpoints/opendm"
+  "model": {
+    "llm_attn_implementation": "sdpa",
+    "vision_attn_implementation": "sdpa",
+    "action_attn_implementation": "sdpa",
+    "liger_kernel": false,
+    "vlm_gradient_checkpointing": true,
+    "ae_gradient_checkpointing": true
+  },
+  "pretrained_path": "/path/to/checkpoints/opendm",
+  "n_action_steps": 10,
+  "gpus": 8
 }

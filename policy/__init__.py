@@ -1,4 +1,6 @@
 """TacMind policy integrations; upstream dependencies are imported only by workers."""
 
-POLICY_TYPES = ("act", "diffusion", "openpi", "opendm", "n0-vtla", "act_tactile", "tacmind0")
-EXTERNAL_TYPES = POLICY_TYPES[2:]
+FRS_POLICIES = ("openpi", "tacmind0")
+BASELINE_TYPES = ("act", "diffusion")
+EXTERNAL_TYPES = ("openpi", "opendm", "n0-vtla", "act_tactile", "tacmind0")
+POLICY_TYPES = (*BASELINE_TYPES, *EXTERNAL_TYPES)

@@ -1,7 +1,6 @@
-"""Validated marker episodes and train-only action statistics for both stages."""
+"""Validated marker episodes and training action statistics."""
 
 import json
-import random
 from functools import lru_cache
 from pathlib import Path
 
@@ -25,17 +24,12 @@ def read_episode_rows(path: str) -> list[dict]:
     return rows
 
 
-def split_episodes(
-    root: Path, fraction: float, seed: int
-) -> tuple[list[str], list[str]]:
-    if not 0 < fraction < 1:
-        raise ValueError("validation_fraction must lie in (0,1)")
-    files = sorted(str(path.resolve()) for path in root.rglob("*.jsonl"))
-    if len(files) < 2:
-        raise ValueError("Need at least two episodes for disjoint train/validation")
-    random.Random(seed).shuffle(files)
-    count = max(1, min(len(files) - 1, round(len(files) * fraction)))
-    return files[count:], files[:count]
+def episode_files(root: str | Path) -> list[str]:
+    root = Path(root).resolve()
+    files = sorted(str(path) for path in root.rglob("*.jsonl"))
+    if not files:
+        raise FileNotFoundError(f"No episode JSONL files in {root}")
+    return files
 
 
 def compute_action_statistics(files: list[str]) -> dict:

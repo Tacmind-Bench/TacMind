@@ -33,14 +33,11 @@ from tacmind0.constants.precision import (
     FP32_MIXED_PRECISION_POLICY,
     MODEL_DTYPE,
 )
-from tacmind0.constants.robot import HISTORY_POOL_SIZE
-from tacmind0.constants.tactile import TACTILE_TOKEN_ID
 from tacmind0.model.base import (
     BasePolicyConfig,
     BasePolicyModel,
 )
 from tacmind0.model.operations import (
-    HISTORY_PAD_TOKEN_ID,
     VLADynamicCache,
     flow_euler_schedule,
     flow_euler_timesteps,
@@ -48,7 +45,6 @@ from tacmind0.model.operations import (
     is_flex_attention_available,
     linear_fp32,
     make_suffix_attn_mask,
-    mask_history_pad_tokens_in_attention,
     patch_decoder_layers,
     posemb_sincos,
     prepare_action_chunk,
@@ -529,7 +525,7 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
     def from_pretrained(cls, *args, **kwargs):
         result = super().from_pretrained(*args, **kwargs)
         model = result[0] if isinstance(result, tuple) else result
-        if getattr(model.config, "tactile_config", None) is not None:
+        if model.config.tactile_config is not None:
             model.tactile_encoder.rebuild_position_buffers()
             model.tactile_encoder.requires_grad_(False)
             model.tactile_encoder.eval()
@@ -542,15 +538,17 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
             validate_contract(config.tactile_config)
         self.model = TacMind0Model(config)
         if config.tactile_config is not None:
-            from tacmind0.tactile.encoder import FrozenTactileEncoder
+            from tacmind0.tactile.encoder import FrozenTactileEncoder, TactileFiLM
 
             self.tactile_encoder = FrozenTactileEncoder(
                 config.tactile_config["backbone"]
             )
-            self.tactile_projector = nn.Linear(
-                384, config.vlm_config.text_config.hidden_size
+            self.tactile_film = TactileFiLM(
+                config.vlm_config.text_config.hidden_size
             )
         self.post_init()
+        if config.tactile_config is not None:
+            self.tactile_film.reset_identity()
 
         # Patch decoder layers to safely handle KV cache during checkpointing.
         patch_decoder_layers(self.model.vlm.model)
@@ -595,21 +593,15 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
             p.requires_grad = False
         logger.info("Frozen VLM token embedding (and tied lm_head).")
 
-    def _resolve_llm_attn_implementation(
+    def _resolve_text_attn_implementation(
         self,
         requested: Literal["auto", "eager", "sdpa", "flex_attention"],
     ) -> str:
         if requested == "auto":
             return "flex_attention" if is_flex_attention_available() else "sdpa"
 
-        if requested == "flex_attention":
-            if not is_flex_attention_available():
-                raise ImportError(
-                    "flex_attention requires PyTorch FlexAttention support "
-                    "(for example torch>=2.5 with torch.nn.attention.flex_attention)"
-                )
-            return requested
-
+        if requested == "flex_attention" and not is_flex_attention_available():
+            raise ImportError("flex_attention requires PyTorch FlexAttention support")
         return requested
 
     def _resolve_vision_attn_implementation(
@@ -632,25 +624,6 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
                 raise RuntimeError("flash_attention_2 requires CUDA")
             if not is_flash_attention_2_available():
                 raise ImportError("flash_attention_2 requires the flash_attn package")
-            return requested
-
-        return requested
-
-    def _resolve_action_attn_implementation(
-        self,
-        requested: Literal["auto", "eager", "sdpa", "flex_attention"],
-    ) -> str:
-        if requested == "auto":
-            return "flex_attention" if is_flex_attention_available() else "sdpa"
-
-        if requested == "flex_attention":
-            if not is_flex_attention_available():
-                raise ImportError(
-                    "flex_attention requires PyTorch FlexAttention support "
-                    "(for example torch>=2.5 with torch.nn.attention.flex_attention)"
-                )
-            return requested
-
         return requested
 
     def set_attention_implementation(
@@ -692,12 +665,12 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
             f"vision={vision_attn_implementation!r}, "
             f"action={action_attn_implementation!r}"
         )
-        llm_attn = self._resolve_llm_attn_implementation(llm_attn_implementation)
+        llm_attn = self._resolve_text_attn_implementation(llm_attn_implementation)
         vision_attn = self._resolve_vision_attn_implementation(
             vision_attn_implementation,
             bf16=bf16,
         )
-        action_attn = self._resolve_action_attn_implementation(
+        action_attn = self._resolve_text_attn_implementation(
             action_attn_implementation
         )
         self.model.vlm.set_attn_implementation(
@@ -718,17 +691,10 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
 
     def _apply_liger_kernel(self):
         """Apply Liger Kernel fused optimizations to the VLM and Action Expert."""
-        try:
-            from liger_kernel.transformers import (
-                apply_liger_kernel_to_gemma3,
-                apply_liger_kernel_to_gemma3_text,
-            )
-        except ImportError:
-            logger.warning(
-                "liger-kernel is not installed; skipping Liger optimizations. "
-                "Install it with: pip install liger-kernel"
-            )
-            return
+        from liger_kernel.transformers import (
+            apply_liger_kernel_to_gemma3,
+            apply_liger_kernel_to_gemma3_text,
+        )
 
         # Patch the VLM (Gemma3ForConditionalGeneration):
         # RMSNorm / GeGLU / RoPE / SigLIP LayerNorm.
@@ -765,42 +731,18 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
         ae_gradient_checkpointing: bool = True,
     ):
         """Configure runtime VLM prefix and AE suffix gradient checkpointing."""
-        vlm_gradient_checkpointing = bool(vlm_gradient_checkpointing)
-        ae_gradient_checkpointing = bool(ae_gradient_checkpointing)
-
-        if vlm_gradient_checkpointing:
-            self.model.vlm.model.language_model.gradient_checkpointing_enable(
-                gradient_checkpointing_kwargs={"use_reentrant": False}
-            )
-            vision_tower = getattr(self.model.vlm.model, "vision_tower", None)
-            if vision_tower is not None and hasattr(
-                vision_tower, "gradient_checkpointing_enable"
-            ):
-                vision_tower.gradient_checkpointing_enable(
+        vlm = self.model.vlm.model
+        for module, enabled in (
+            (vlm.language_model, vlm_gradient_checkpointing),
+            (vlm.vision_tower, vlm_gradient_checkpointing),
+            (self.model.action_expert, ae_gradient_checkpointing),
+        ):
+            if enabled:
+                module.gradient_checkpointing_enable(
                     gradient_checkpointing_kwargs={"use_reentrant": False}
                 )
-            elif vision_tower is not None and hasattr(
-                vision_tower, "gradient_checkpointing"
-            ):
-                vision_tower.gradient_checkpointing = True
-        else:
-            self.model.vlm.model.language_model.gradient_checkpointing_disable()
-            vision_tower = getattr(self.model.vlm.model, "vision_tower", None)
-            if vision_tower is not None and hasattr(
-                vision_tower, "gradient_checkpointing_disable"
-            ):
-                vision_tower.gradient_checkpointing_disable()
-            elif vision_tower is not None and hasattr(
-                vision_tower, "gradient_checkpointing"
-            ):
-                vision_tower.gradient_checkpointing = False
-
-        if ae_gradient_checkpointing:
-            self.model.action_expert.gradient_checkpointing_enable(
-                gradient_checkpointing_kwargs={"use_reentrant": False}
-            )
-        else:
-            self.model.action_expert.gradient_checkpointing_disable()
+            else:
+                module.gradient_checkpointing_disable()
 
     # -----------------------------------------------------------------------
     # Training forward pass
@@ -816,8 +758,6 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
         cache_position: torch.LongTensor | None = None,
         action: torch.FloatTensor | None = None,
         action_mask: torch.BoolTensor | None = None,
-        history_pixel_values: torch.Tensor | None = None,
-        history_mask: torch.BoolTensor | None = None,
         tactile_pixel_values: torch.Tensor | None = None,
         **kwargs,
     ) -> Gemma3CausalLMOutputWithPast:
@@ -830,14 +770,12 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
         if (valid_actions <= 0).any():
             raise ValueError("Each training sample must contain a valid action")
 
-        # Step 1: prefix forward — history via unused0 scatter, current views via VLM.
+        # Step 1: encode the multimodal prefix and cache its keys and values.
         kv_cache, prefix_hidden_states = self._compute_prefix_cache(
             input_ids=input_ids,
             attention_mask=attention_mask,
             pixel_values=pixel_values,
             token_type_ids=token_type_ids,
-            history_pixel_values=history_pixel_values,
-            history_mask=history_mask,
             tactile_pixel_values=tactile_pixel_values,
         )
         prefix_len = prefix_hidden_states.shape[1]
@@ -909,24 +847,16 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
         attention_mask: torch.Tensor | None = None,
         pixel_values: torch.Tensor | None = None,
         token_type_ids: torch.LongTensor | None = None,
-        states: torch.FloatTensor | None = None,
-        image_masks: torch.BoolTensor | None = None,
         diffusion_steps: int = 10,
-        past_key_values: Cache | None = None,
         action_mask: torch.BoolTensor | None = None,
-        history_pixel_values: torch.Tensor | None = None,
-        history_mask: torch.BoolTensor | None = None,
         tactile_pixel_values: torch.Tensor | None = None,
         reference_action: torch.Tensor | None = None,
-        **kwargs,
     ) -> torch.Tensor:
         kv_cache, prefix_hidden_states = self._compute_prefix_cache(
             input_ids=input_ids,
             attention_mask=attention_mask,
             pixel_values=pixel_values,
             token_type_ids=token_type_ids,
-            history_pixel_values=history_pixel_values,
-            history_mask=history_mask,
             tactile_pixel_values=tactile_pixel_values,
         )
         prefix_len = prefix_hidden_states.shape[1]
@@ -1062,7 +992,7 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
         device: torch.device,
         dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        invisible_prefix_token_ids = (HISTORY_PAD_TOKEN_ID,)
+        pad_token_id = self.model.vlm.model.language_model.padding_idx
         attention_mask = make_suffix_attn_mask(
             input_ids=input_ids,
             prefix_len=prefix_len,
@@ -1070,17 +1000,11 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
             batch_size=int(input_ids.shape[0]),
             device=device,
             dtype=dtype,
-            pad_token_id=self.model.vlm.model.language_model.padding_idx,
-            invisible_prefix_token_ids=invisible_prefix_token_ids,
+            pad_token_id=pad_token_id,
         )
-        position_ids = self._build_suffix_position_ids(
-            prefix_len,
-            suffix_len,
-            device,
-            input_ids=input_ids,
-            pad_token_id=self.model.vlm.model.language_model.padding_idx,
-            invisible_prefix_token_ids=invisible_prefix_token_ids,
-        )
+        effective_prefix_len = input_ids[:, :prefix_len].ne(pad_token_id).sum(dim=1)
+        suffix_offsets = torch.arange(suffix_len, device=device)
+        position_ids = effective_prefix_len[:, None] + suffix_offsets
         return attention_mask, position_ids
 
     def _compute_prefix_cache(
@@ -1090,140 +1014,60 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
         attention_mask: torch.Tensor | None,
         pixel_values: torch.Tensor | None,
         token_type_ids: torch.LongTensor | None,
-        history_pixel_values: torch.Tensor | None = None,
-        history_mask: torch.BoolTensor | None = None,
         tactile_pixel_values: torch.Tensor | None = None,
         cache_cls: type[Cache] = VLADynamicCache,
     ) -> tuple[Cache, torch.Tensor]:
-        """Fill VLM KV cache; history images are injected separately from current views.
+        """Fill the VLM KV cache for the action expert.
 
-        History uses ``<unused0>`` placeholders replaced via vision features +
-        ``masked_scatter``. Unavailable slots use ``<unused1>`` pads; those
-        positions are zeroed in embeds and masked in attention/position ids.
-        Current camera images go through the
-        standard Gemma3 multimodal path (``pixel_values`` + ``token_type_ids``).
+        FiLM modulates current-image features before they enter the prefix.
+        Vision-only checkpoints use the standard Gemma3 multimodal path.
         """
         # Action suffixes attend to the full prefix in every layer. Keep the
         # same KV tensors in training and inference, including sliding layers.
         kv_cache = cache_cls(config=self.model.language_model.config)
         prefix_inputs_embeds = None
         vlm_model = self.model.vlm.model
-        embed_tokens = vlm_model.get_input_embeddings()
-        has_history_pixels = (
-            history_pixel_values is not None
-            and history_mask is not None
-            and bool(history_mask.any().item())
-        )
-        # Tactile prefixes always need embeddings. Avoid synchronizing just to
-        # decide whether zeroing history-pad positions is necessary.
-        needs_embeddings = (
-            self.config.tactile_config is not None
-            or has_history_pixels
-            or bool((input_ids == HISTORY_PAD_TOKEN_ID).any().item())
-        )
-        if needs_embeddings:
-            inputs_embeds = embed_tokens(input_ids)
-            inputs_embeds = inputs_embeds.masked_fill(
-                (input_ids == HISTORY_PAD_TOKEN_ID).unsqueeze(-1), 0
-            )
-
-            if has_history_pixels:
-                pixels = history_pixel_values.to(
-                    device=inputs_embeds.device,
-                    dtype=next(vlm_model.vision_tower.parameters()).dtype,
-                )
-                image_features = vlm_model.get_image_features(
-                    pixels, return_dict=True
-                ).pooler_output
-
-                spatial = int(image_features.shape[1] ** 0.5)
-                hidden = image_features.shape[-1]
-                grid = image_features.view(-1, spatial, spatial, hidden).permute(
-                    0, 3, 1, 2
-                )
-                grid = F.adaptive_avg_pool2d(
-                    grid, output_size=(HISTORY_POOL_SIZE, HISTORY_POOL_SIZE)
-                )
-                image_features = grid.permute(0, 2, 3, 1).reshape(
-                    -1, HISTORY_POOL_SIZE * HISTORY_POOL_SIZE, hidden
-                )
-
-                history_mask_expanded = history_mask.unsqueeze(-1).expand_as(
-                    inputs_embeds
-                )
-                prefix_inputs_embeds = inputs_embeds.masked_scatter(
-                    history_mask_expanded, image_features
-                )
-            else:
-                prefix_inputs_embeds = inputs_embeds
-
         if self.config.tactile_config is not None:
             if tactile_pixel_values is None:
                 raise ValueError("TacMind-0 requires tactile_pixel_values")
             if pixel_values is None:
                 raise ValueError("TacMind-0 requires current vision pixels")
-            if input_ids.shape[1] == 0:
-                raise ValueError("TacMind-0 requires exactly one tactile CLS token")
-            tactile_mask = input_ids == TACTILE_TOKEN_ID
-            image_mask = input_ids == vlm_model.config.image_token_id
-            positions = torch.arange(input_ids.shape[1], device=input_ids.device)
-            tactile_position = tactile_mask.long().argmax(dim=1, keepdim=True)
-            # Check the whole batch in one device-to-host transfer. Boolean
-            # indexing here also synchronizes CUDA to size its dynamic output.
-            checks = [
-                (tactile_mask.sum(dim=1) == 1).all(),
-                (image_mask.sum(dim=1) == 2 * vlm_model.config.mm_tokens_per_image).all()
-                & (pixel_values.shape[0] == 2 * input_ids.shape[0]),
-                ~(image_mask & (positions >= tactile_position)).any(),
-            ]
-            messages = [
-                "TacMind-0 requires exactly one tactile CLS token",
-                "TacMind-0 requires two current views per sample",
-                "Tactile CLS must follow all image tokens",
-            ]
-            if attention_mask is not None:
-                checks.append((~tactile_mask | attention_mask.bool()).all())
-                messages.append("Tactile CLS must be visible in the attention mask")
-            for valid, message in zip(
-                torch.stack(checks).cpu().tolist(), messages, strict=True
-            ):
-                if not valid:
-                    raise ValueError(message)
             z = self.tactile_encoder(tactile_pixel_values)
             if z.shape[0] != input_ids.shape[0]:
                 raise ValueError("Tactile batch does not match language batch")
-            tactile_token = self.tactile_projector(
-                z.to(dtype=self.tactile_projector.weight.dtype)
+            features = vlm_model.get_image_features(
+                pixel_values.to(dtype=next(vlm_model.vision_tower.parameters()).dtype),
+                return_dict=True,
+            ).pooler_output
+            features = self.tactile_film(features, z)
+            image_mask = input_ids == vlm_model.config.image_token_id
+            expected = 2 * features.shape[1]
+            if not torch.all(image_mask.sum(dim=1) == expected):
+                raise ValueError(
+                    "Image token count must match two current views per sample"
+                )
+            text_embeds = vlm_model.get_input_embeddings()(input_ids)
+            prefix_inputs_embeds = text_embeds.masked_scatter(
+                image_mask.unsqueeze(-1).expand_as(text_embeds),
+                features.to(text_embeds.dtype),
             )
-            if prefix_inputs_embeds is None:
-                prefix_inputs_embeds = embed_tokens(input_ids)
-            prefix_inputs_embeds = prefix_inputs_embeds.masked_scatter(
-                tactile_mask.unsqueeze(-1).expand_as(prefix_inputs_embeds),
-                tactile_token.to(prefix_inputs_embeds),
-            )
-            # Vision features follow Gemma3's normal path; only the CLS slot is replaced.
-            if token_type_ids is not None:
-                token_type_ids = token_type_ids.masked_fill(tactile_mask, 0)
+            pixel_values = None
         elif tactile_pixel_values is not None:
             raise ValueError("Tactile input supplied to a vision-only checkpoint")
 
-        prefix_attention_mask = mask_history_pad_tokens_in_attention(
-            input_ids=input_ids,
+        if attention_mask is None:
+            attention_mask = torch.ones_like(input_ids, dtype=torch.long)
+        prefix_position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp_min_(0)
+        prefix_outputs = vlm_model(
+            input_ids=None if prefix_inputs_embeds is not None else input_ids,
             attention_mask=attention_mask,
+            position_ids=prefix_position_ids,
+            past_key_values=kv_cache,
+            inputs_embeds=prefix_inputs_embeds,
+            pixel_values=pixel_values,
+            token_type_ids=token_type_ids,
+            use_cache=True,
         )
-        prefix_position_ids = (prefix_attention_mask.cumsum(dim=-1) - 1).clamp_min_(0)
-        model_kwargs = {
-            "input_ids": None if prefix_inputs_embeds is not None else input_ids,
-            "attention_mask": prefix_attention_mask,
-            "position_ids": prefix_position_ids,
-            "past_key_values": kv_cache,
-            "inputs_embeds": prefix_inputs_embeds,
-            "pixel_values": pixel_values,
-            "token_type_ids": token_type_ids,
-            "use_cache": True,
-        }
-
-        prefix_outputs = self.model.vlm.model(**model_kwargs)
         return kv_cache, prefix_outputs.last_hidden_state
 
     def _extract_prefix_cache_tensors(
@@ -1267,27 +1111,6 @@ class TacMind0ForConditionalGeneration(BasePolicyModel):
 
     def _suffix_hidden_dtype(self) -> torch.dtype:
         return next(self.model.action_expert.parameters()).dtype
-
-    def _build_suffix_position_ids(
-        self,
-        prefix_len,
-        suffix_len,
-        device,
-        input_ids: torch.Tensor,
-        pad_token_id=0,
-        invisible_prefix_token_ids: tuple[int, ...] = (),
-    ):
-        valid_prefix = input_ids[:, :prefix_len] != pad_token_id  # [B, prefix_len]
-        for token_id in invisible_prefix_token_ids:
-            valid_prefix = valid_prefix & (input_ids[:, :prefix_len] != token_id)
-        effective_prefix_len = valid_prefix.sum(dim=1)  # [B]
-
-        # suffix position ids = [effective_prefix_len, effective_prefix_len+1, ...]
-        suffix_offsets = torch.arange(suffix_len, device=device).unsqueeze(
-            0
-        )  # [1, suffix_len]
-        pos = effective_prefix_len.unsqueeze(1) + suffix_offsets  #  [B, suffix_len]
-        return pos
 
     def _suffix_forward(
         self,

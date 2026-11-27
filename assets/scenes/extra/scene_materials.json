@@ -1952,8 +1952,7 @@
     "objects/lab_table/table_instanceable.usd": {
       "material_references": {
         "/DemoTable/Visuals": {
-          "source": "objects/lab_table/table.usd",
-          "prim_path": "/DemoTable/Visuals"
+          "source": "objects/lab_table/table.usd"
         }
       }
     },

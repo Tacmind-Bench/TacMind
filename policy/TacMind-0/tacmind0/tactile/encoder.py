@@ -97,3 +97,34 @@ class FrozenTactileEncoder(nn.Module):
             "loaded_keys": sorted(selected),
             "excluded_keys": sorted(key for key in state if not key.startswith(prefix)),
         }
+
+
+class TactileFiLM(nn.Module):
+    """TacDream FiLM on projected current-image tokens, shared by both views."""
+
+    def __init__(self, vision_dim: int) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(384, 384), nn.SiLU(), nn.Linear(384, 2 * vision_dim)
+        )
+        self.reset_identity()
+
+    def reset_identity(self) -> None:
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(
+        self, vision: torch.Tensor, tactile: torch.Tensor, images_per_sample: int = 2
+    ) -> torch.Tensor:
+        if vision.shape[0] != tactile.shape[0] * images_per_sample:
+            raise ValueError(
+                "Current images must contain exactly two ordered views per sample"
+            )
+        modulation = self.net(tactile.to(self.net[0].weight.dtype))
+        modulation = (
+            modulation.repeat_interleave(images_per_sample, dim=0)
+            .unsqueeze(1)
+            .to(vision.dtype)
+        )
+        gamma, beta = modulation.chunk(2, dim=-1)
+        return (1 + gamma) * vision + beta

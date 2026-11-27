@@ -6,34 +6,28 @@ soft-tissue model. Native loaded points are diagnostic samples, not gel area.
 
 from copy import deepcopy
 import math
-from numbers import Real
 
 import numpy as np
 
+from benchmark.tasks.extra.contact_assets import tabletop_height
 from benchmark.tasks.extra.contact_runtime import ContactRuntime, rotation
+from benchmark.tasks.extra.progress import advance_sample
 
 
 NAMES = ('mechanism', 'reference_a', 'reference_b')
-FIELDS = ('defect_force_n', 'reference_a_force_n', 'reference_b_force_n',
-          'contact_y_m', 'contact_z_m', 'target_error_m', 'gel_clearance_m',
-          'housing_contact_load_n', 'other_robot_force_n', 'penetration_m',
-          'gel_compression_m', 'gel_thickness_m', 'attachment_error_m',
-          'attachment_angle_rad', 'object_speed_m_s', 'angular_speed_rad_s', 'gel_force_n',
-          'gel_speed_m_s', 'non_inspection_gel_force_n', 'robot_force_n')
-SIGNED_FIELDS = frozenset(('contact_y_m', 'contact_z_m'))
-FORCES = FIELDS[:3]
+FORCES = ('defect_force_n', 'reference_a_force_n', 'reference_b_force_n')
 
 
 class InspectionProgress:
     """Three short probes with liftoff, then an irrevocable terminal answer."""
 
     def __init__(self, task):
-        self.task, self.kind = task, 'surface_inspection'
+        self.task = task
         self.goal, self.config = task['goals'][0], task['success_config']
         self.reset()
 
     def reset(self):
-        self.samples = self.motion_samples = 0
+        self.samples = 0
         self.last_sample = self.active = self.origin = None
         self.elapsed = self.dwell = self.liftoff = self.stable_time = 0.
         self.visited = set()
@@ -42,25 +36,9 @@ class InspectionProgress:
         self.invalid_reason = None
         self.result = {'success': False, 'reason': 'inspection sequence not observed'}
 
-    def update(self, sample, dt, *, sample_id=None, advanced=True):
-        if (isinstance(dt, bool) or not isinstance(dt, Real) or not math.isfinite(dt)
-                or not 0 < dt <= self.task['episode_config']['physics_dt']+1e-12):
-            raise ValueError('Inspection history requires positive physics-rate samples')
-        if not advanced:
+    def update(self, sample, dt, *, sample_id, advanced=True):
+        if not advance_sample(self, sample_id, advanced):
             return deepcopy(self.result)
-        if type(sample_id) is not int or sample_id < 1:
-            raise ValueError('Inspection sample IDs must be positive integers')
-        if sample_id == self.last_sample:
-            return deepcopy(self.result)
-        if sample_id != self.samples+1:
-            raise ValueError('Inspection requires consecutive native sample IDs')
-        for key in FIELDS:
-            value = sample.get(key)
-            if (not isinstance(value, Real) or isinstance(value, bool) or not math.isfinite(value)
-                    or (key not in SIGNED_FIELDS and value < 0)):
-                raise ValueError(f'Missing or invalid inspection metric: {key}')
-        self.samples += 1
-        self.last_sample = sample_id
         self.elapsed += dt
         g = self.goal
         contacts = [i for i,key in enumerate(FORCES) if sample[key] >= self.config['contact_threshold_n']]
@@ -80,7 +58,6 @@ class InspectionProgress:
                 # continuous dwell; never sum separate above-threshold impacts.
                 self.dwell = 0.
                 self.releasing = False
-            self.motion_samples += 1
             self.liftoff = 0.
             point = np.array([sample['contact_y_m'], sample['contact_z_m']])
             if self.active is None:
@@ -180,12 +157,9 @@ def window_center(corners, position, orientation):
 
 
 class InspectionRuntime(ContactRuntime):
-    def __init__(self, env):
-        self.env, self.kind = env, 'surface_inspection'
-        self.spec, self.goal = env.task['objects']['mechanism'], env.task['goals'][0]
-        self.geometry = {}
-        self.initialized, self.last_sample = False, {}
-        self._install_observer()
+    def _extra_snapshot_tensors(self):
+        return {f'{name}/root': self.env.scene[name].data.root_state_w[0]
+                for name in ('reference_a', 'reference_b')}
 
     def _sample(self, dt):
         from benchmark.tasks.extra.latch import contact_load, contact_penetration
@@ -296,13 +270,11 @@ class InspectionRuntime(ContactRuntime):
                 'status':'measured', 'pairs':rows, 'scope':'Bench-mounted kinematic fixtures, not free-body weight support.'}
 
 
-def supported_reset_poses(env, poses):
-    from benchmark.tasks.extra.latch import supported_reset_poses as support
+def supported_reset_poses(poses):
     result = deepcopy(poses)
     for name in NAMES:
-        # Reuse the native tabletop ray for every physical mount.
-        shifted = support(env, {'mechanism':deepcopy(poses[name])})
-        result[name]['position'][2] = shifted['mechanism']['position'][2]
+        p = result[name]['position']
+        p[2] = tabletop_height(p, missing=f"No native tabletop beneath inspection coupon {name}") + .0002
     return result
 
 
@@ -356,7 +328,7 @@ def execute_inspection(env, motion):
         env.expert_phase = probe
         p,yaw = path[i+1]
         q = quaternions[i+1]
-        _move(env,motion,*path[i],quaternion=q,duration=1.5,planned=probe == 0,converge=True)
+        _move(env,motion,*path[i],quaternion=q,duration=None if probe == 0 else 1.5,planned=probe == 0,converge=True)
         _hold(env,motion,.12)
         _move(env,motion,p-normal*.004,yaw,quaternion=q,duration=1.,converge=True)
         # Bounded normal search stops at measured contact. It does not change
@@ -374,7 +346,7 @@ def execute_inspection(env, motion):
             raise RuntimeError('No stable native front-window gel contact inside the bounded inspection stroke')
         if probe == 3:
             _hold(env,motion,.8)
-            if not env.progress.result.get('success',False):
+            if not env.progress.result['success']:
                 raise RuntimeError(f'Inspection expert did not complete the physical success contract: {env.progress.result}')
             return
         _move(env,motion,p-normal*.006,yaw,quaternion=q,duration=.2)

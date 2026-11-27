@@ -1,4 +1,4 @@
-"""Fine-tune pretrained Tac-LeWM on episode-isolated TacMind-0 marker data.
+"""Fine-tune pretrained Tac-LeWM on the supplied TacMind-0 marker episodes.
 
 This is a separate world-model stage. The downstream policy still freezes the
 exported tactile encoder. No source repository or online model download is used.
@@ -19,8 +19,8 @@ from torch.utils.data import DataLoader, Dataset, DistributedSampler
 
 from tacmind0.data.episodes import (
     compute_action_statistics,
+    episode_files,
     read_episode_rows,
-    split_episodes,
 )
 from tacmind0.data.sample_index import EpisodeSampleIndex
 from tacmind0.data.transforms import LoadImages
@@ -175,7 +175,7 @@ def training_metrics(metrics, gradient_norm, *, distributed: bool, weight: float
     return result
 
 
-def _write_checkpoint(path, model, optimizer, step, config, resources, pixels):
+def _write_checkpoint(path, model, optimizer, step, config, resources, device):
     torch.save(model.state_dict(), path / "world_model.pt")
     torch.save(
         {
@@ -183,8 +183,8 @@ def _write_checkpoint(path, model, optimizer, step, config, resources, pixels):
             "step": step,
             "torch_rng": torch.get_rng_state(),
             "python_rng": random.getstate(),
-            "cuda_rng": torch.cuda.get_rng_state(pixels.device)
-            if pixels.device.type == "cuda"
+            "cuda_rng": torch.cuda.get_rng_state(device)
+            if device.type == "cuda"
             else None,
         },
         path / "trainer.pt",
@@ -203,11 +203,11 @@ def _write_checkpoint(path, model, optimizer, step, config, resources, pixels):
     (path / "finetuning.json").write_text(json.dumps(config, indent=2))
 
 
-def save_checkpoint(path, model, optimizer, step, config, resources, pixels):
+def save_checkpoint(path, model, optimizer, step, config, resources, device):
     """Publish a checkpoint after all files have been written."""
     with staged_checkpoint(path) as staged:
         _write_checkpoint(
-            staged, model, optimizer, step, config, resources, pixels
+            staged, model, optimizer, step, config, resources, device
         )
 
 
@@ -216,14 +216,13 @@ def run(args):
         args.steps < 1
         or args.batch_size < 2
         or args.lr <= 0
-        or args.validation_batches < 1
         or not np.isfinite(args.lr)
         or not np.isfinite(args.sigreg_weight)
         or args.sigreg_weight < 0
         or args.workers < 0
     ):
         raise ValueError(
-            "Require steps>=1, batch_size>=2, lr>0 and validation_batches>=1"
+            "Require steps>=1, batch_size>=2, finite lr>0, finite sigreg_weight>=0 and workers>=0"
         )
     distributed = int(os.environ.get("WORLD_SIZE", "1")) > 1
     if distributed:
@@ -240,30 +239,34 @@ def run(args):
         device = torch.device(args.device)
     torch.manual_seed(args.seed + rank)
     random.seed(args.seed + rank)
-    resources = args.resume or args.resources
+    train = episode_files(args.jsonl_dir)
+    resources, weights = args.resources, args.weights
+    initial_weights = str(weights)
+    train_scope, freeze_batchnorm = args.train_scope, args.freeze_batchnorm
     if args.resume:
-        config = json.loads((args.resume / "finetuning.json").read_text())
-        train, val = config["train_episodes"], config["validation_episodes"]
-        stats = config["action_statistics"]
-        weights = args.resume / "world_model.pt"
+        saved = json.loads((args.resume / "finetuning.json").read_text())
+        if saved["train_episodes"] != train:
+            raise ValueError("Tac-LeWM optimizer resume requires the same complete training dataset. "
+                             "Use --weights and --resources to initialize a new run.")
+        stats = saved["action_statistics"]
+        resources, weights = args.resume, args.resume / "world_model.pt"
+        initial_weights = saved["initial_weights"]
+        train_scope, freeze_batchnorm = saved["train_scope"], saved["freeze_batchnorm"]
     else:
-        train, val = split_episodes(args.jsonl_dir, args.validation_fraction, args.seed)
         stats = compute_action_statistics(train)
-        weights = args.weights
-        config = {
-            "initial_weights": str(weights),
-            "train_episodes": train,
-            "validation_episodes": val,
-            "action_statistics": stats,
-            "learning_rate": args.lr,
-            "sigreg_weight": args.sigreg_weight,
-            "sequence": "two consecutive frames, each with 8x stride-5 marker history",
-            "batch_size": args.batch_size,
-            "seed": args.seed,
-            "train_scope": args.train_scope,
-            "freeze_batchnorm": args.freeze_batchnorm,
-            "image_root": str(Path(args.image_dir).resolve()),
-        }
+    config = {
+        "initial_weights": initial_weights,
+        "action_statistics": stats,
+        "learning_rate": args.lr,
+        "sigreg_weight": args.sigreg_weight,
+        "sequence": "two consecutive frames, each with 8x stride-5 marker history",
+        "batch_size": args.batch_size,
+        "seed": args.seed,
+        "train_scope": train_scope,
+        "freeze_batchnorm": freeze_batchnorm,
+        "train_episodes": train,
+        "image_root": str(Path(args.image_dir).resolve()),
+    }
     exists = torch.tensor(
         [int(args.output_dir.exists()) if rank == 0 else 0], device=device
     )
@@ -278,8 +281,6 @@ def run(args):
     if distributed:
         dist.barrier(device_ids=[local_rank])
     model = load_world_model(weights, resources).to(device)
-    train_scope = config["train_scope"]
-    freeze_batchnorm = bool(config["freeze_batchnorm"])
     batchnorm_layers = configure_finetune_model(
         model,
         train_scope=train_scope,
@@ -303,11 +304,11 @@ def run(args):
         random.setstate(state["python_rng"])
         if device.type == "cuda" and state["cuda_rng"] is not None:
             torch.cuda.set_rng_state(state["cuda_rng"], device=device)
-    marker_cache_size = getattr(args, "marker_cache_size", 256)
-    train_data = FineTuneDataset(train, args.image_dir, stats, marker_cache_size)
-    val_data = FineTuneDataset(val, args.image_dir, stats, marker_cache_size)
+    train_data = FineTuneDataset(train, args.image_dir, stats, args.marker_cache_size)
     if len(train_data) < args.batch_size * world_size:
-        raise ValueError("Training split is smaller than batch_size")
+        raise ValueError("Training data must contain at least one global batch")
+    if rank == 0:
+        print(f"Training on {len(train)} episodes ({len(train_data)} windows)", flush=True)
     sampler = (
         DistributedSampler(
             train_data,
@@ -330,27 +331,6 @@ def run(args):
         multiprocessing_context="spawn" if args.workers else None,
         pin_memory=device.type == "cuda",
     )
-    validation = DataLoader(
-        val_data,
-        batch_size=args.batch_size,
-        shuffle=False,
-        sampler=(
-            DistributedSampler(
-                val_data,
-                num_replicas=world_size,
-                rank=rank,
-                shuffle=False,
-                drop_last=False,
-            )
-            if distributed
-            else None
-        ),
-        num_workers=0,
-        pin_memory=device.type == "cuda",
-    )
-    validation_batches = max(
-        1, (args.validation_batches + world_size - 1) // world_size
-    )
     regularizer = SIGReg().to(device)
     epoch = 0
     if sampler is not None:
@@ -359,7 +339,7 @@ def run(args):
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
 
     def shutdown_loader_iterator(current_iterator):
-        """Stop spawned workers before a distributed barrier or final validation."""
+        """Stop spawned workers before advancing the epoch or saving."""
         shutdown = getattr(current_iterator, "_shutdown_workers", None)
         if shutdown is not None:
             shutdown()
@@ -401,42 +381,9 @@ def run(args):
     if distributed:
         dist.barrier(device_ids=[local_rank])
 
-    model.eval()
-    validation_error_sum = torch.zeros((), device=device, dtype=torch.float64)
-    validation_count = torch.zeros((), device=device, dtype=torch.float64)
-    sample_pixels = None
-    with torch.no_grad():
-        for batch_index, batch in enumerate(validation):
-            if batch_index >= validation_batches:
-                break
-            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-            _, metrics = objective(model, batch, regularizer, step, args.sigreg_weight)
-            count = len(batch["pixels"])
-            validation_error_sum += metrics["prediction_mse"].to(torch.float64) * count
-            validation_count += count
-            if rank == 0:
-                sample_pixels = batch["pixels"][:, 0]
-    if distributed:
-        validation_stats = torch.stack([validation_error_sum, validation_count])
-        dist.all_reduce(validation_stats, op=dist.ReduceOp.SUM)
-        validation_error_sum, validation_count = validation_stats
-    error_sum, count = torch.stack([validation_error_sum, validation_count]).cpu().tolist()
-    if count <= 0:
-        raise RuntimeError("Validation produced no samples")
-    if not np.isfinite(error_sum):
-        raise RuntimeError("Validation produced a nonfinite result")
     if rank == 0:
-        if sample_pixels is None:
-            raise RuntimeError("Rank 0 did not receive a validation batch")
-        validation_mse = error_sum / count
         config.update(
             training=logs,
-            validation_mse=validation_mse,
-            validation_batches=validation_batches * world_size
-            if distributed
-            else validation_batches,
-            train_scope=train_scope,
-            freeze_batchnorm=freeze_batchnorm,
             batchnorm_layers=batchnorm_layers,
             total_steps=step,
             distributed_world_size=world_size,
@@ -444,7 +391,7 @@ def run(args):
         )
         destination = args.output_dir / f"checkpoint-{step}"
         save_checkpoint(
-            destination, model, optimizer, step, config, resources, sample_pixels
+            destination, model, optimizer, step, config, resources, device
         )
         (args.output_dir / "report.json").write_text(json.dumps(config, indent=2))
         print(f"Encoder checkpoint: {destination / 'encoder.pt'}", flush=True)
@@ -481,8 +428,6 @@ def main():
         action="store_true",
         help="Allow BatchNorm buffers/affine parameters to update (not recommended).",
     )
-    parser.add_argument("--validation-fraction", type=float, default=0.1)
-    parser.add_argument("--validation-batches", type=int, default=100)
     parser.add_argument("--seed", type=int, default=19)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()

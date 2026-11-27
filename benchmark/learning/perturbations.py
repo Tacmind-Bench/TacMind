@@ -22,7 +22,7 @@ def run_evaluation_looks(app, args, looks, run):
             report = {'perturbation': look.to_dict(), 'look': name}
             if sweep:
                 summary['looks'].append({'look': name, 'results': str(child.output_dir / 'results.json'),
-                                         'perturbation': look.to_dict(), 'status': 'running'})
+                                         'perturbation': report['perturbation'], 'status': 'running'})
                 write_json(args.output_dir / 'results.json', summary)
             try:
                 evaluate(app, child, report, run=run)

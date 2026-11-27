@@ -27,8 +27,8 @@ class TacFRSServingMixin:
             if mode not in ("frs", "tac_frs"):
                 raise ValueError("sampling.mode must be frs or tac_frs")
             if mode == "frs":
-                return super()._infer()
-            if not hasattr(self, "tac_frs_runtime"):
+                return super()._infer(body)
+            if self.tac_frs_runtime is None:
                 raise ValueError("Checkpoint does not contain Tac-FRS weights")
             if sampling.get("reference_action") is not None:
                 raise ValueError("Tac-FRS generates its own reference action")

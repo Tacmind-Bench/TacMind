@@ -16,8 +16,8 @@ class TaximSimulatorCfg(GelSightSimulatorCfg):
     calib_folder_path: str = str(CALIB_GELSIGHT_MINI)
     """Calibration folder; other sensor models must supply their own calibration."""
 
-    backend: str = "auto"
-    """Backend selection for Taxim; the Isaac adapter requires torch."""
+    backend: str = "torch"
+    """The Isaac adapter uses Torch. Existing configurations may also specify "auto"."""
 
     with_shadow: bool = False
 

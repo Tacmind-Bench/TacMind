@@ -1,12 +1,5 @@
 # Inherit vendor model/lewm.yaml (scratch ViT-tiny/14 encoder + predictor).
 # `_self_` last so DualEncoderJEPA `_target_` wins over jepa.JEPA.
-# Default values are the fair mix baseline. Do not change them to WM-28.
-# Best tested combination (Hydra overrides, see docs/lewm_wm_experiments.md):
-#   mosaic_posemb=finger_slot mosaic_readout=last_slot_lr
-#   vision_views=agentview_wrist vision_fuse=concat mosaic_rest_sub=log
-#   vision_context=residual vision_center=false vision_history=all
-#   force_context=off proprio_context=off drop_vision_p=0 drop_action_p=0
-#   mosaic_layout=full history_size=3 pred_mask=none
 defaults:
   - lewm
   - _self_
@@ -84,10 +77,6 @@ vision_views: agentview
 vision_fuse: mean
 # Stored 4x4 mosaic. Do not crop: the image is not the WM-01 failure.
 mosaic_layout: full
-# off | subtract | divide | log | smooth_div | highpass (WM-10..13).
-# WM-28 uses log; keep the default off for the fair baseline.
-# Default off. Does not drop RGB; camera residual stays on.
-mosaic_rest_sub: "off"
 # off | residual (WM-15) | action (WM-16). Default off: fair baseline
 # does not use force. Residual adds a zero-init Linear(6, 192) in
 # predict, like the camera residual. Action concatenates 6-D wrench

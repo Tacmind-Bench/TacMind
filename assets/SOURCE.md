@@ -2,9 +2,8 @@
 
 [中文](SOURCE.zh-CN.md)
 
-The table, cube and frame-marker assets come from NVIDIA's Isaac Sim 5.1 collection,
-`Assets/Isaac/5.1/Isaac`. They reside in
-`objects/seattle_lab_table/`, `objects/dex_cube/` and `objects/frame_prim/`.
+The table and frame-marker assets come from NVIDIA's Isaac Sim 5.1 collection,
+`Assets/Isaac/5.1/Isaac`. They reside in `objects/seattle_lab_table/` and `objects/frame_prim/`.
 Asset paths: [asset manifest](../benchmark/config/asset_manifest.json).
 
 The pallet wood textures in `materials/pallet_wood/textures/` come from the same collection:

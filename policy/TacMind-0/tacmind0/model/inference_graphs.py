@@ -11,6 +11,23 @@ from .operations import flow_euler_timesteps
 logger = logging.getLogger(__name__)
 
 
+def pad_action_prefix(input_ids, keys, values, prefix_len, pad_token_id):
+    """Pad only the action attention cache; valid tokens and positions stay intact."""
+    if input_ids.shape[-1] != prefix_len or any(
+        tensor.shape[-2] != prefix_len for tensor in (*keys, *values)
+    ):
+        raise ValueError("Action prefix IDs and KV lengths must match")
+    padding = (-prefix_len) % 64
+    if not padding:
+        return input_ids, keys, values, prefix_len
+    return (
+        torch.nn.functional.pad(input_ids, (0, padding), value=pad_token_id),
+        tuple(torch.nn.functional.pad(k, (0, 0, 0, padding)) for k in keys),
+        tuple(torch.nn.functional.pad(v, (0, 0, 0, padding)) for v in values),
+        prefix_len + padding,
+    )
+
+
 class ActionFlowGraphs:
     """Capture the ordinary integrator; callers must serialize GPU requests.
 
@@ -26,9 +43,14 @@ class ActionFlowGraphs:
         self.backend = backend
         self.cuda_graphs = cuda_graphs
         self.profiles = OrderedDict()
-        self.engines = {}
+        self.engines = OrderedDict()
+        self.parked_engines = OrderedDict()
+        self.profile_engines = {}
         self.validations = OrderedDict()
         self.weight_signature = None
+        self.engine_builds = 0
+        self.engine_activations = 0
+        self.engine_evictions = 0
 
     def _signature(self):
         model = self.policy.model
@@ -58,11 +80,41 @@ class ActionFlowGraphs:
 
     def clear(self):
         for profile in self.profiles.values():
-            if isinstance(profile, tuple):
+            if profile is not None:
                 profile[0].reset()
         self.profiles.clear()
+        self.profile_engines.clear()
         self.engines.clear()
+        self.parked_engines.clear()
         self.validations.clear()
+
+    def _engine(self, key, build):
+        """Keep two engines on GPU and eight recently used engines on CPU."""
+        if key in self.engines:
+            self.engines.move_to_end(key)
+            return self.engines[key]
+        if len(self.engines) == 2:
+            retired_key, retired = self.engines.popitem(last=False)
+            for profile_key, owner in list(self.profile_engines.items()):
+                if owner == retired_key:
+                    profile = self.profiles.pop(profile_key, None)
+                    if profile is not None:
+                        profile[0].reset()
+                    del self.profile_engines[profile_key]
+            retired.park()
+            self.engine_evictions += 1
+            self.parked_engines[retired_key] = retired
+        engine = self.parked_engines.pop(key, None)
+        if engine is None:
+            engine = build()
+            self.engine_builds += 1
+        else:
+            engine.activate()
+            self.engine_activations += 1
+        self.engines[key] = engine
+        if len(self.parked_engines) > 8:
+            self.parked_engines.popitem(last=False)
+        return engine
 
     def __call__(
         self,
@@ -102,6 +154,17 @@ class ActionFlowGraphs:
             self.clear()
             self.weight_signature = signature
         keys, values = policy._extract_prefix_cache_tensors(kv_cache)
+        original_prefix_len, validation_flow = prefix_len, flow
+        if self.backend == "tensorrt":
+            input_ids, keys, values, prefix_len = pad_action_prefix(
+                input_ids, keys, values, prefix_len,
+                policy.model.vlm.model.language_model.padding_idx,
+            )
+            flow = dict(flow, input_ids=input_ids, prefix_len=prefix_len,
+                        kv_cache=SimpleNamespace(layers=[
+                            SimpleNamespace(keys=k, values=v)
+                            for k, v in zip(keys, values, strict=True)
+                        ]))
         inputs = (noise, input_ids, action_mask, tactile_modulations, *keys, *values)
         key = (
             prefix_len,
@@ -127,23 +190,23 @@ class ActionFlowGraphs:
                 tuple((x.shape, x.dtype) for x in (*keys, *values)),
                 modulation_dtype,
             )
-            if engine_key not in self.engines:
-                if len(self.engines) == 2:
-                    self.clear()
+            def build_engine():
                 with (
                     torch.cuda.device(noise.device),
                     torch.random.fork_rng(devices=[noise.device.index]),
                 ):
-                    self.engines[engine_key] = TensorRTSuffix(
+                    return TensorRTSuffix(
                         policy, noise, flow, modulation_dtype=modulation_dtype
                     )
-            runner = self.engines[engine_key]
-            if key not in self.validations:
-                expected = policy._integrate_action_flow(noise, **flow)
+            runner = self._engine(engine_key, build_engine)
+            self.profile_engines[key] = engine_key
+            validation_key = (original_prefix_len, key)
+            if validation_key not in self.validations:
+                expected = policy._integrate_action_flow(noise, **validation_flow)
                 actual = policy._integrate_action_flow(
                     noise, **flow, suffix_runner=runner
                 )
-                self.validations[key] = check_actions(
+                self.validations[validation_key] = check_actions(
                     actual,
                     expected,
                     bf16=(
@@ -151,7 +214,7 @@ class ActionFlowGraphs:
                         or torch.is_autocast_enabled("cuda")
                     ),
                 )
-                logger.info("TensorRT action validation: %s", self.validations[key])
+                logger.info("TensorRT action validation: %s", self.validations[validation_key])
                 if len(self.validations) > 8:
                     self.validations.popitem(last=False)
             flow["suffix_runner"] = runner
@@ -159,25 +222,16 @@ class ActionFlowGraphs:
             return policy._integrate_action_flow(noise, **flow)
         if key not in self.profiles:
             if len(self.profiles) == 4:
-                _, retired = self.profiles.popitem(last=False)
-                if isinstance(retired, tuple):
+                retired_key, retired = self.profiles.popitem(last=False)
+                self.profile_engines.pop(retired_key, None)
+                if retired is not None:
                     retired[0].reset()
             self.profiles[key] = None
             return policy._integrate_action_flow(noise, **flow)
         self.profiles.move_to_end(key)
         profile = self.profiles[key]
-        if profile is False:
-            return policy._integrate_action_flow(noise, **flow)
         if profile is None:
-            try:
-                profile = self._capture(inputs, len(keys), flow)
-            except (RuntimeError, AssertionError):
-                self.profiles[key] = False
-                logger.warning(
-                    "CUDA Graph capture failed; using ordinary action integration",
-                    exc_info=True,
-                )
-                return policy._integrate_action_flow(noise, **flow)
+            profile = self._capture(inputs, len(keys), flow)
             self.profiles[key] = profile
         graph, buffers, output, _timesteps = profile
         for target, source in zip(buffers, inputs, strict=True):

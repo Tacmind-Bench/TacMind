@@ -20,12 +20,37 @@ tacmind = "benchmark.__main__:main"
 include-package-data = false
 
 [tool.setuptools.packages.find]
-include = ["benchmark*", "policy", "policy.act", "policy.diffusion", "policy.adapters", "policy.tacmind0", "policy.act_tactile*"]
+include = ["benchmark*", "policy", "policy.act", "policy.act.detr*", "policy.act_tactile", "policy.act_tactile.detr*",
+           "policy.diffusion", "policy.adapters", "policy.tacmind0"]
 exclude = ["*.__pycache__*", "tmp*", "third_party*", "test*", "examples*", "data*", "build*", "dist*",
            "assets.objects*", "assets.robots*", "assets.scenes*", "assets.materials*", "assets.backgrounds*"]
 
 [tool.setuptools.package-data]
-benchmark = ["config/*.json", "config/*.txt", "tasks/*/tasks.json", "backends/gsmini/LICENSE.RoboLab"]
-policy = ["*.json", "*.md", "configs/*.json", "act/*.json", "diffusion/*.json"]
-"policy.act_tactile" = ["LICENSE", "LICENSE.UniVTAC", "detr/LICENSE"]
+benchmark = [
+    "config/asset_layout.json",
+    "config/asset_manifest.json",
+    "config/dependency_sources.json",
+    "config/gsmini_evaluation_lengths.json",
+    "config/learning.txt",
+    "config/simulation.txt",
+    "config/whiteboard_ink.json",
+    "config/patches/curobo-78fd485-attachment.patch",
+    "tasks/*/tasks.json",
+    "backends/gsmini/LICENSE.RoboLab",
+]
+policy = [
+    "sources.json",
+    "optional-assets.md",
+    "optional-assets.zh-CN.md",
+    "act/config.json",
+    "diffusion/config.json",
+    "configs/act_tactile.json",
+    "configs/n0-vtla.json",
+    "configs/opendm.json",
+    "configs/openpi.json",
+    "configs/taclewm_pretrain.json",
+    "configs/tacmind0.json",
+]
+"policy.act.detr" = ["LICENSE", "LICENSE.ACT", "LICENSE.UniVTAC"]
+"policy.act_tactile.detr" = ["LICENSE", "LICENSE.ACT", "LICENSE.UniVTAC"]
 "benchmark.backends.gsmini.tacex" = ["LICENSE.Tabero", "simulation_approaches/gpu_taxim/sim/LICENSE"]

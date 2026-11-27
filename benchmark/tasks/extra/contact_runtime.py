@@ -11,8 +11,8 @@ import math
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-
-CONTACT_KINDS = frozenset(("push", "roll", "gears", "hang", "slip"))
+from benchmark.scene.collision_geometry import bounds_corners
+from benchmark.tasks.extra.contact_assets import CONTACT_GEOMETRY, tabletop_height
 
 
 def aggregate_contact_segments(values, counts, starts, *, average, default):
@@ -175,57 +175,6 @@ def reset_fixed_mounts(env, poses):
             raise RuntimeError(f"No world-fixed joint found for the fixed fixture {name}")
 
 
-def native_initial_state(env):
-    """Snapshot native roots, twists, joints and the robot command at reset."""
-    states = {}
-    for name in ("robot", *env.task["objects"]):
-        asset = env.scene[name]
-        row = {"root_state": asset.data.root_state_w.cpu().tolist()}
-        if hasattr(asset.data, "joint_pos"):
-            row.update(joint_positions=asset.data.joint_pos.cpu().tolist(),
-                       joint_velocities=asset.data.joint_vel.cpu().tolist())
-        states[name] = row
-    return {"assets": states, "action": env.action.detach().cpu().tolist()}
-
-
-def restore_native_initial_state(env, state):
-    """Restore a recorded native reset before the first robot action."""
-    import torch
-    from benchmark.tasks.extra.environment import ExtraProgress
-
-    if env.extra_step_counter != 0:
-        raise RuntimeError("Native initialization may only be restored before episode actions")
-    if set(state["assets"]) != {"robot", *env.task["objects"]}:
-        raise ValueError("Replay native initialization has different task bodies")
-    env._resetting = True
-    runtime = getattr(env, "contact_runtime", None)
-    if runtime is not None:
-        runtime.initialized = False
-    try:
-        for name, row in state["assets"].items():
-            asset = env.scene[name]
-            value = torch.tensor(row["root_state"], device=env.device, dtype=torch.float32)
-            asset.write_root_pose_to_sim(value[:, :7])
-            asset.write_root_velocity_to_sim(value[:, 7:])
-            if "joint_positions" in row:
-                q = torch.tensor(row["joint_positions"], device=env.device, dtype=torch.float32)
-                dq = torch.tensor(row["joint_velocities"], device=env.device, dtype=torch.float32)
-                asset.write_joint_state_to_sim(q, dq)
-                if name == "robot":
-                    asset.set_joint_position_target(q)
-        env.action.copy_(torch.tensor(state["action"], device=env.device, dtype=env.action.dtype))
-        env.scene.write_data_to_sim()
-        env.sim.forward()
-        env.scene.update(0.)
-        env.scene.reset()
-        env.progress = ExtraProgress(env.task)
-        env.initial_state = env._snapshot()
-        if runtime is not None:
-            runtime.reset()
-    finally:
-        env._resetting = False
-
-
 class ContactRuntime:
     """One post-update observer, also consumed by recording and validation."""
 
@@ -233,15 +182,18 @@ class ContactRuntime:
         self.env = env
         self.kind = env.task["episode_config"]["task_type"]
         self.spec = env.task["objects"]["mechanism"]
-        from benchmark.tasks.extra.contact_assets import asset_specs
-        self.geometry = asset_specs()[self.spec["type"]]
-        self.hook_geometry = asset_specs().get("extra_mug_hook")
+        if self.kind in {"roll", "hang", "stand"}:
+            self.geometry = CONTACT_GEOMETRY[self.spec["type"]]
+        if self.kind == "hang":
+            self.hook_geometry = CONTACT_GEOMETRY["extra_mug_hook"]
         self.goal = env.task["goals"][0]
         self.initialized = False
         self.last_sample = {}
+        self._cpu_cache = None
+        self._release_collision_bounds = None
         self._install_observer()
 
-    def _install_observer(self):
+    def _install_observer(self, *, after_sample=None):
         """Sample after native scene updates; skip reset and zero-time refreshes."""
         env = self.env
         self.original_update = env.scene.update
@@ -252,21 +204,23 @@ class ContactRuntime:
                 self.physics_steps += 1
                 self.last_sample = self.sample(float(dt))
                 env.progress.update(self.last_sample, float(dt), sample_id=self.physics_steps)
+                if after_sample is not None:
+                    after_sample()
             return result
 
         env.scene.update = update
 
     def pose(self, name="mechanism"):
-        cached = getattr(self, "_cpu_cache", {}).get(f"{name}/root")
-        if cached is not None:
+        if self._cpu_cache is not None:
+            cached = self._cpu_cache[f"{name}/root"]
             return cached[:3].copy(), rotation(cached[3:7])
         data = self.env.scene[name].data
         return data.root_pos_w[0].detach().cpu().numpy().copy(), rotation(
             data.root_quat_w[0].detach().cpu().numpy())
 
     def hand_pose(self):
-        cached = getattr(self, "_cpu_cache", {}).get("robot/hand")
-        if cached is not None:
+        if self._cpu_cache is not None:
+            cached = self._cpu_cache["robot/hand"]
             return cached[:3].copy(), rotation(cached[3:7])
         robot = self.env.scene["robot"]
         index = robot.body_names.index("panda_hand")
@@ -275,10 +229,9 @@ class ContactRuntime:
 
     def force(self, name):
         """Normal and tangential vectors acting on the sensor body, by filter."""
-        cached = getattr(self, "_cpu_cache", {})
-        if f"{name}/normal" in cached:
-            normal = cached[f"{name}/normal"].reshape(-1, 3)
-            tangent = cached[f"{name}/tangent"].reshape(-1, 3)
+        if self._cpu_cache is not None:
+            normal = self._cpu_cache[f"{name}/normal"].reshape(-1, 3)
+            tangent = self._cpu_cache[f"{name}/tangent"].reshape(-1, 3)
         else:
             data = self.env.scene[name].data
             normal = data.force_matrix_w[0].detach().cpu().numpy().reshape(-1, 3)
@@ -318,29 +271,16 @@ class ContactRuntime:
         self.previous_axial = 0.
         self.history = []
         self.table_height = self._table_height()
-        if self.kind == "push" and hasattr(self.env, "sim"):
+        if self.kind == "push":
             draw_push_path(self)
         self.initialized = True
         self.last_sample = self.sample(0.)
 
     def _table_height(self):
-        import omni.physx
-
-        values = []
-        def hit(item):
-            if "/Table/" in item.collision:
-                values.append(float(item.position[2]))
-            return True
-        omni.physx.get_physx_scene_query_interface().raycast_all(
-            (float(self.position[0]), float(self.position[1]), 1.), (0., 0., -1.), 1., hit)
-        if not values:
-            raise RuntimeError("No physical tabletop below the new contact task")
-        return max(values)
+        return tabletop_height(self.position, missing="No physical tabletop below the new contact task")
 
     def lowest_point(self, position, orientation):
-        from itertools import product
-
-        corners = np.asarray(list(product(*zip(*self.spec["view_bounds_local_m"]))))
+        corners = np.asarray(bounds_corners(self.spec["view_bounds_local_m"]))
         return float((orientation.apply(corners)+position)[:, 2].min())
 
     def _snapshot_tensors(self):
@@ -365,6 +305,7 @@ class ContactRuntime:
         if self.kind == "hang":
             names.append("hook_contact")
             root("hook")
+        if self.kind in {"hang", "stand", "press_slide", "surface_inspection", "ram"}:
             robot = self.env.scene["robot"]
             tensors["robot/body_positions"] = robot.data.body_pos_w[0]
             tensors["robot/body_quaternions"] = robot.data.body_quat_w[0]
@@ -389,12 +330,7 @@ class ContactRuntime:
                 normal, _, _, _, counts, starts = sensor.contact_physx_view.get_contact_data(
                     dt=self.env.cfg.sim.dt)
                 load = target_contact_magnitude(normal, counts, starts)
-                friction = getattr(sensor, "_extra_contact_friction_data", None)
-                if friction is None:
-                    # Native adapters without the retained Isaac friction
-                    # reduction still use the same raw view and timestep.
-                    force, _, counts, starts = sensor.contact_physx_view.get_friction_data(dt=self.env.cfg.sim.dt)
-                    friction = force, counts, starts
+                friction = sensor._extra_contact_friction_data
                 loads.append(load+target_contact_magnitude(*friction))
             # Normal contacts and friction patches are not one-to-one. The
             # sum of their magnitudes is an upper bound, never gel support.
@@ -418,7 +354,7 @@ class ContactRuntime:
         try:
             return self._sample(dt)
         finally:
-            self._cpu_cache = {}
+            self._cpu_cache = None
 
     def _sample(self, dt):
         env, kind = self.env, self.kind
@@ -582,7 +518,7 @@ class ContactRuntime:
             cup_points[:, 0] -= spec["body_center_x_m"]
             outside_body = np.linalg.norm(cup_points[:, :2], axis=-1) > spec["body_radius_m"]+.0005
             outside_body |= ((cup_points[:, 2] < -.0005)
-                             | (cup_points[:, 2] > spec.get("body_top_m", spec["height_m"])+.0005))
+                             | (cup_points[:, 2] > spec["body_top_m"]+.0005))
             handle_only = bool(np.all(distance <= spec["handle_tube_radius_m"]+.001)
                                and outside_body.all())
         center_world = p+r.apply(center)
@@ -599,9 +535,8 @@ class ContactRuntime:
 
     def _release_geometry(self):
         """Cache enabled gripper collider boxes in each actual rigid-body frame."""
-        if hasattr(self, "_release_collision_bounds"):
+        if self._release_collision_bounds is not None:
             return self._release_collision_bounds
-        from itertools import product
         from pxr import Gf, Usd, UsdGeom, UsdPhysics
 
         stage = self.env.sim.stage
@@ -626,8 +561,8 @@ class ContactRuntime:
             if box.IsEmpty():
                 raise RuntimeError(f"Missing release-clearance collision bounds: {prim.GetPath()}")
             matrix = transforms.GetLocalToWorldTransform(prim)*transforms.GetLocalToWorldTransform(body).GetInverse()
-            corners = np.asarray([matrix.Transform(Gf.Vec3d(*point)) for point in
-                                  product(*zip(box.GetMin(), box.GetMax()))])
+            corners = np.asarray([matrix.Transform(Gf.Vec3d(*point))
+                                  for point in bounds_corners((box.GetMin(), box.GetMax()))])
             if not np.isfinite(corners).all():
                 raise RuntimeError(f"Nonfinite release-clearance collision bounds: {prim.GetPath()}")
             rows.append((robot.body_names.index(body.GetName()), corners))
@@ -645,13 +580,8 @@ class ContactRuntime:
         enclosing boxes fill concavities, so the result can reject a genuinely
         clear pose but cannot certify clearance by measuring pad centers only.
         """
-        robot = self.env.scene["robot"]
-        cached = getattr(self, "_cpu_cache", {})
-        positions = cached.get("robot/body_positions")
-        quaternions = cached.get("robot/body_quaternions")
-        if positions is None:
-            positions = robot.data.body_pos_w[0].detach().cpu().numpy()
-            quaternions = robot.data.body_quat_w[0].detach().cpu().numpy()
+        positions = self._cpu_cache["robot/body_positions"]
+        quaternions = self._cpu_cache["robot/body_quaternions"]
         low, high = np.asarray(self.spec["view_bounds_local_m"])
         distances = []
         for index, corners in self._release_geometry():
@@ -667,15 +597,9 @@ class ContactRuntime:
         object_relative_r = hand_r.inv()*r
         suspended = self.lowest_point(p, r) >= self.table_height+.03
         two_pads = min(state["left_gel_force_n"], state["right_gel_force_n"]) >= .05
-        cached_hand = getattr(self, "_cpu_cache", {}).get("robot/hand")
-        if cached_hand is not None:
-            hand_speed = float(np.linalg.norm(cached_hand[7:10]))
-            hand_angular_speed = float(np.linalg.norm(cached_hand[10:13]))
-        else:
-            robot = self.env.scene["robot"]
-            hand_index = robot.body_names.index("panda_hand")
-            hand_speed = float(robot.data.body_lin_vel_w[0, hand_index].norm())
-            hand_angular_speed = float(robot.data.body_ang_vel_w[0, hand_index].norm())
+        cached_hand = self._cpu_cache["robot/hand"]
+        hand_speed = float(np.linalg.norm(cached_hand[7:10]))
+        hand_angular_speed = float(np.linalg.norm(cached_hand[10:13]))
         axis_angle = math.acos(float(np.clip(abs(r.apply([0., 0., 1.])[2]), 0., 1.)))
         quiet = (state["object_speed_m_s"] < .01 and state["angular_speed_rad_s"] < .1
                  and hand_speed < .005 and hand_angular_speed < .05
@@ -691,7 +615,7 @@ class ContactRuntime:
             axis = reference_hand_r.inv().apply([0., 0., -1.])
             axial = float(np.dot(relative-initial_p, axis))
             if dt > 0:
-                axial_speed = (axial-getattr(self, "previous_axial", 0.))/dt
+                axial_speed = (axial-self.previous_axial)/dt
             self.previous_axial = axial
             hand_translation = float(np.linalg.norm(hand_p-reference_hand_p))
             hand_angle = float((reference_hand_r.inv()*hand_r).magnitude())
@@ -781,14 +705,6 @@ class ContactRuntime:
         return {"passed": passed, "status": "measured", "tolerance_m": .001,
                 "scope": "Populated native cooked contact pairs: task/table, task/robot, task/hook or gear pairs; joint-represented bearings excluded.",
                 "pairs": rows}
-
-    def initial_state(self):
-        """Snapshot the resolved native reset for diagnostic replay."""
-        return native_initial_state(self.env)
-
-    def restore(self, state):
-        """Reset-only restoration; never used by an expert during an episode."""
-        restore_native_initial_state(self.env, state)
 
     def close(self):
         self.env.scene.update = self.original_update

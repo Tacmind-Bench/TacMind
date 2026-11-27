@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import math
+
 from benchmark.backends.gsmini.environment import PlanningFailed
 
 
-def _collision_cache_sizes(*worlds):
+ARM_LIMIT_MARGIN_RAD = 0.02
+
+
+def _collision_cache_sizes(world, *cache_worlds):
     """Fit every planned world without launching collision lanes for spare slots."""
+    worlds = (world, *cache_worlds)
     return {
-        kind: max((len(getattr(world, kind) or ()) for world in worlds), default=0)
-        for kind in ("mesh", "cuboid")
+        "mesh": max(len(scene.mesh) for scene in worlds),
+        "cuboid": max(len(scene.cuboid) for scene in worlds),
     }
 
 
@@ -22,20 +29,15 @@ def _create_motion_planner(env, seed: int, world, *cache_worlds,
     if robot_config is None:
         from benchmark.backends.gsmini.sensors import planner_robot
         robot_config = planner_robot
-    if not 0.0 < velocity_scale <= 1.0:
-        raise ValueError("velocity_scale must be in (0, 1]")
     robot = robot_config(env)
     if velocity_scale != 1.0:
-        robot_cfg = robot.get("robot_cfg", robot)
-        robot_cfg["kinematics"]["cspace"]["velocity_scale"] = velocity_scale
+        robot["robot_cfg"]["kinematics"]["cspace"]["velocity_scale"] = velocity_scale
 
     options = {}
     if trajectory_knots is not None:
         from curobo.content import get_task_configs_path
         from curobo.config_io import load_yaml
 
-        if type(trajectory_knots) is not int or trajectory_knots < 6:
-            raise ValueError("trajectory_knots must be an integer >= 6")
         # cuRobo rounds each spline span to a control tick. Fewer knots let
         # short moves finish sooner without resampling or skipping validation.
         transition = load_yaml(str(get_task_configs_path() / "trajopt/transition_bspline_trajopt.yml"))
@@ -51,58 +53,29 @@ def _create_motion_planner(env, seed: int, world, *cache_worlds,
         num_trajopt_seeds=num_trajopt_seeds,
         **options,
     ))
-    planner._collision_geometry_version = getattr(world, "_geometry_version", None)
+    planner._collision_geometry_version = world._geometry_version
     return planner
+
+
+@contextmanager
+def collection_motion_planner(env, seed, world, *cache_worlds, session=None, **options):
+    """Reuse a session planner or warm and close a planner for just this episode."""
+    if session is not None:
+        yield session.acquire_planner(env, seed, world, *cache_worlds, **options)
+    else:
+        with _create_motion_planner(env, seed, world, *cache_worlds, **options) as planner:
+            planner.warmup(enable_graph=True, num_warmup_iterations=1)
+            yield planner
 
 
 def _planner_joint_state(robot, planner):
     """Snapshot measured joints in cuRobo's order without aliasing PhysX buffers."""
     from curobo.types import JointState
 
-    return JointState.from_position(
-        robot.data.joint_pos.clone(), joint_names=robot.joint_names,
-    ).reorder(planner.joint_names)
-
-
-def _attach_payload_spheres(manager, attach, *args, **kwargs):
-    """Preserve ordinary fits; conservatively enclose a failed VOXEL payload fit."""
-    from unittest.mock import patch
-
-    original_fit = manager.fit_spheres
-
-    def fit_spheres(*fit_args, **fit_kwargs):
-        spheres = original_fit(*fit_args, **fit_kwargs)
-        result = getattr(manager, "_last_fit_result", None)
-        diagnostics = getattr(result, "debug_info", None) or {}
-        if diagnostics.get("fit_type") == "voxel" and diagnostics.get("fallback_used"):
-            import numpy as np
-            import torch
-
-            # Pinned cuRobo retries VOXEL unchanged, then samples fixed-radius
-            # surface spheres. Enclose its complete mesh (or convex hull) in
-            # that same frame; attachment.update applies the link transform.
-            vertices = np.asarray(getattr(getattr(result, "used_mesh", None), "vertices", []), dtype=np.float64)
-            if vertices.ndim != 2 or vertices.shape[1] != 3 or not len(vertices) or not np.isfinite(vertices).all():
-                raise RuntimeError("Cannot conservatively enclose an invalid payload mesh")
-            center = spheres.new_tensor((vertices.min(axis=0) + vertices.max(axis=0)) / 2)
-            # Account for center rounding before rounding the radius upward.
-            radius = np.linalg.norm(vertices - center.detach().cpu().numpy(), axis=1).max()
-            if not np.isfinite(radius) or radius <= 0:
-                raise RuntimeError("Cannot conservatively enclose a degenerate payload mesh")
-            radius = torch.nextafter(spheres.new_tensor(radius), spheres.new_tensor(float("inf")))
-            spheres = torch.cat((center, radius[None]))[None]
-            print(f"[CUROBO] VOXEL payload fallback: enclosing {len(vertices)} mesh vertices "
-                  f"with radius {radius.item():.6f}m", flush=True)
-        if spheres.shape[0] != 1:
-            return spheres
-        # Use cuRobo's disabled-slot radius; keep the active collision sphere unchanged.
-        padded = spheres.new_zeros((2, 4))
-        padded[0] = spheres[0]
-        padded[1, 3] = -100.0
-        return padded
-
-    with patch.object(manager, "fit_spheres", fit_spheres):
-        return attach(*args, **kwargs)
+    robot_names = robot.joint_names
+    names = list(planner.joint_names)
+    indices = [robot_names.index(name) for name in names]
+    return JointState.from_position(robot.data.joint_pos[..., indices], joint_names=names)
 
 
 def _attach_payload_for_planning(
@@ -123,34 +96,20 @@ def _attach_payload_for_planning(
     world = read_collision_world(env, world_objects)
     update_collision_world(planner, world)
     payload_path = object_path or f"/World/envs/env_0/{object_name}"
-    names = [item.name for item in world.objects
-             if item.name == payload_path or item.name.startswith(payload_path + "/")]
-    if not names:
-        raise RuntimeError(
-            f"cuRobo collision world is missing {object_name}; "
-            f"available objects: {[item.name for item in world.objects]}"
-        )
+    payload = [item for item in world.objects
+               if item.name == payload_path or item.name.startswith(payload_path + "/")]
+    names = [item.name for item in payload]
     robot = env.scene["robot"]
     current = _planner_joint_state(robot, planner)
     pose_offset = Pose.from_list([0, 0, 0, 1, 0, 0, 0], DeviceCfg(device=env.device))
     collision_names = set(planner.scene_collision_checker.get_obstacle_names())
-    missing = set(names) - collision_names
     manager = planner.attachment_manager
-    attach, payload, options = manager.attach_from_scene, names, {}
-    if missing:
-        payload = [world.get_obstacle(name) for name in names]
-        if any(obstacle is None for obstacle in payload):
-            raise RuntimeError(f"cuRobo scene lost payload geometry: {sorted(missing)}")
-        attach = manager.attach
-        options["disable_obstacle_names"] = [name for name in names if name in collision_names]
-    _attach_payload_spheres(
-        manager, attach, current, payload, num_spheres=4, sphere_fit_type=SphereFitType.VOXEL,
+    manager.attach(
+        current, payload, num_spheres=4, sphere_fit_type=SphereFitType.VOXEL,
         # cuRobo already transformed scene meshes into the robot frame.
-        world_objects_pose_offset=pose_offset, **options,
+        world_objects_pose_offset=pose_offset,
+        disable_obstacle_names=[name for name in names if name in collision_names],
     )
-    if missing:
-        print(f"[CUROBO] payload absent from world cache; attaching directly: "
-              f"{sorted(missing)}", flush=True)
     print(f"[CUROBO] attached payload collision: {names}", flush=True)
 
 
@@ -195,7 +154,7 @@ def _plan_nearest_branch(planner, goal, current):
         nearest = _nearest_joint_solution(candidates, success, current.position, max_joint_jump=None)
         seeds = nearest[:, None].repeat(1, planner.trajopt_solver.config.num_seeds, 1)
         options = {}
-        if attempt >= 1 and getattr(planner, "graph_planner", None) is not None:
+        if attempt >= 1 and planner.graph_planner is not None:
             # Retain cuRobo's obstacle-routing fallback on the selected IK branch.
             trajectory = planner._get_graph_seed_trajectories(state, seeds)
             if trajectory is None:
@@ -221,11 +180,11 @@ def _plan_pose(env, app, planner, action, hand_pose, label, *,
     linear_insertion = label in ("insertion", "angled_insertion", "dynamic_insert",
                                  "vertical_insertion")
     if settle_seconds is None:
-        settle_seconds = 1.0 if linear_insertion else getattr(env, "motion_free_settle_s", 0.2)
+        settle_seconds = 1.0 if linear_insertion else env.motion_free_settle_s
     if linear_insertion:
         non_terminal_scale = 1.0 if label == "vertical_insertion" else 10.0
         if label == "angled_insertion":
-            non_terminal_scale = getattr(env, "insertion_path_scale", 1.0)
+            non_terminal_scale = env.insertion_path_scale
         # Goal-frame projection makes local z follow Task 0's tilted bore.
         criterion = ToolPoseCriteria.linear_motion(
             axis="z", non_terminal_scale=non_terminal_scale,
@@ -239,8 +198,8 @@ def _plan_pose(env, app, planner, action, hand_pose, label, *,
         for _ in range(4 if goal_for_duration is not None else 1):
             goal = GoalToolPose.from_poses({"panda_hand": hand_pose})
             plan = _plan_nearest_branch(planner, goal, current)
-            if (goal_for_duration is None or plan is None or plan.success is None
-                    or not plan.success.all().item()):
+            plan_succeeded = plan is not None and plan.success.all().item()
+            if not plan_succeeded or goal_for_duration is None:
                 break
             steps = int(plan.interpolated_last_tstep.max().item())
             arrival = goal_for_duration(
@@ -255,11 +214,10 @@ def _plan_pose(env, app, planner, action, hand_pose, label, *,
             planner.enable_link_collision(contact_links)
         if linear_insertion:
             planner.update_tool_pose_criteria({"panda_hand": ToolPoseCriteria()})
-    if plan is None or plan.success is None or not plan.success.all().item():
-        status = "no plan" if plan is None else getattr(plan, "status", plan.success)
+    if not plan_succeeded:
+        status = "no plan" if plan is None else plan.success
         world_goal = Pose(robot.data.root_pos_w, robot.data.root_quat_w).multiply(hand_pose)
         current_tcp = env.scene["ee_frame"].data.target_pos_w[:, 0]
-        reachability = "not checked"
         try:
             ik = planner.ik_solver.solve_pose(goal, current)
             reachability = str(bool(ik.success.any().item()))
@@ -273,15 +231,14 @@ def _plan_pose(env, app, planner, action, hand_pose, label, *,
     print(f"[PLAN] {label}", flush=True)
     execute_trajectory(env, app, plan, None, action, settle_seconds=settle_seconds,
                        repeat_factor=repeat_factor,
-                       **({"interpolate_repeats": True} if interpolate_repeats else {}),
-                       tracking_wait_s=getattr(env, "motion_tracking_wait_s", 0.0),
-                       max_tracking_error=(getattr(env, "motion_insertion_tracking_tolerance_rad",
-                                                  getattr(env, "motion_tracking_tolerance_rad", 0.10))
+                       interpolate_repeats=interpolate_repeats,
+                       tracking_wait_s=env.motion_tracking_wait_s,
+                       max_tracking_error=(env.motion_insertion_tracking_tolerance_rad
                                            if linear_insertion else
                                            0.08 if label == "dynamic_source_grasp" else
                                            0.06 if label in ("dynamic_transfer",
                                                              "dynamic_transfer_correction")
-                                           else getattr(env, "motion_tracking_tolerance_rad", 0.05)))
+                                           else env.motion_tracking_tolerance_rad))
 
 
 def _move(env, app, planner, action, position, label, *, quaternion=None,
@@ -311,47 +268,55 @@ def _tcp_object_pose(env):
 
 
 def _gripper_opening(env):
-    geometry = getattr(env.cfg, "grasp_geometry", None)
-    if geometry is not None:
-        return geometry(env)[0]
     robot = env.scene["robot"]
     fingers, _ = robot.find_joints(env.cfg.actions.gripper_action.joint_names)
     return (robot.data.joint_pos[:, fingers].sum(dim=-1)
-            + getattr(env.cfg, "grasp_width_offset", 0.0))
+            + env.cfg.grasp_width_offset)
+
+
+def _gripper_at_open_target(robot, finger_ids, target):
+    """Check that every finger is within 1 mm of its commanded open position."""
+    error = (robot.data.joint_pos[:, finger_ids] - target).abs().max().item()
+    if not math.isfinite(error):
+        raise RuntimeError("Nonfinite gripper state during opening")
+    return error <= 0.001
 
 
 def _open_gripper(env, app, action, max_seconds=0.5, *, require_fully_open=True):
-    """Observe two open samples; final release may use its original time budget."""
-    import math
+    """Open from the measured aperture over 0.5 seconds, then wait for two open samples."""
+    import torch
     from benchmark.backends.gsmini.execution import step_env
+    from benchmark.tasks.success import GoalNotReached
 
     robot = env.scene["robot"]
     ids, _ = robot.find_joints(env.cfg.actions.gripper_action.joint_names)
-    target = env.action_manager.get_term("gripper_action")._open_command
-    action[:, -1] = 1.0
+    gripper = env.action_manager.get_term("gripper_action")
+    target = gripper._open_command
+    start = (2 * ((robot.data.joint_pos[:, ids] - gripper._close_command)
+                  / (target - gripper._close_command)) - 1).amax(dim=-1).clamp(-1., 1.)
+    opened = torch.ones_like(start)
+    release_steps = math.ceil(0.5 / env.step_dt)
     quiet = 0
-    for _ in range(math.floor(max_seconds / env.step_dt)):
+    for step in range(release_steps + math.floor(max_seconds / env.step_dt)):
+        action[:, -1] = torch.lerp(start, opened, min((step + 1) / release_steps, 1.0))
         step_env(env, app, action)
-        error = (robot.data.joint_pos[:, ids] - target).abs().max().item()
-        if not math.isfinite(error):
-            raise RuntimeError("Nonfinite gripper state during opening")
-        quiet = quiet + 1 if error <= 0.001 else 0
+        at_target = _gripper_at_open_target(robot, ids, target)
+        quiet = quiet + 1 if step >= release_steps and at_target else 0
         if quiet >= 2:
             return
     if require_fully_open:
-        raise RuntimeError("The gripper did not fully open before retreat")
+        raise GoalNotReached("The gripper did not fully open before retreat")
 
 
 def _verify_pose_stability(env, app, action, *, context: str,
                            max_position_drift: float = 0.005,
                            max_orientation_drift: float = 0.10,
-                           max_wait_seconds: float | None = None,
-                           pose_reader=None, advance=None):
+                           max_wait_seconds: float,
+                           pose_reader=None, advance=None) -> None:
     """Check a 0.5-second pose window using the caller's frame and step when supplied."""
-    import math
     from curobo.types import Pose
     from benchmark.backends.gsmini.execution import step_env
-    from benchmark.tasks.success import PoseStabilityWindow
+    from benchmark.tasks.success import GoalNotReached, PoseStabilityWindow
 
     data = env.scene["object"].data
     if pose_reader is None:
@@ -362,33 +327,26 @@ def _verify_pose_stability(env, app, action, *, context: str,
     window = PoseStabilityWindow(
         pose_reader(), step_dt=env.step_dt, max_position_drift=max_position_drift,
         max_orientation_drift=max_orientation_drift)
-    if max_wait_seconds is not None and (
-            not math.isfinite(max_wait_seconds) or max_wait_seconds < 0.5):
-        raise ValueError("max_wait_seconds must be finite and at least 0.5 seconds")
-    limit = window.steps if max_wait_seconds is None else math.ceil(max_wait_seconds / env.step_dt)
+    limit = math.ceil(max_wait_seconds / env.step_dt)
     for _ in range(limit):
         advance()
-        outside, position_drift, orientation_drift = window.observe(pose_reader())
-        if outside and max_wait_seconds is None:
-            raise RuntimeError(
-                f"{context} exceeded pose drift limits: "
-                f"position drift={position_drift:.4f}m, "
-                f"orientation drift={orientation_drift:.3f}rad")
+        window.observe(pose_reader())
         if window.ready:
             print(f"[STABLE] {context}: {window.steps * env.step_dt:.2f}s, "
                   f"peak drift={window.peak_position_drift:.4f}m, "
                   f"{window.peak_orientation_drift:.3f}rad", flush=True)
-            return window.peak_position_drift, window.peak_orientation_drift
-    raise RuntimeError(f"{context} did not stabilize within {limit * env.step_dt:g}s")
+            return
+    raise GoalNotReached(f"{context} did not stabilize within {limit * env.step_dt:g}s")
 
 
 def _check_grasp_motion(env):
     import torch
+    from benchmark.tasks.success import GoalNotReached
 
     expected = env.grasp_reference
     actual = _tcp_object_pose(env)
     opening = _gripper_opening(env)
-    center_local = getattr(env, "grasp_center_local", None)
+    center_local = env.grasp_center_local
     if center_local is None:
         position_error = torch.linalg.vector_norm(actual.position - expected.position, dim=-1)
     else:
@@ -400,19 +358,21 @@ def _check_grasp_motion(env):
     angle_error = actual.angular_distance(expected)
     # Center tracking allows rolling payloads to rotate. Threaded payloads
     # must also retain their grasp orientation to transmit screw torque.
-    orientation_required = center_local is None or getattr(env, "require_grasp_orientation", False)
-    orientation_valid = ((angle_error <= 0.35).all() if orientation_required else
-                         (torch.isfinite(angle_error).all()
-                          & (torch.linalg.vector_norm(actual.quaternion, dim=-1) > 0).all()))
-    valid = (torch.isfinite(torch.cat((actual.position, actual.quaternion), dim=-1)).all()
-             & (position_error <= 0.02).all() & orientation_valid
-             & torch.isfinite(opening).all() & (opening > 0.001).all())
+    orientation_required = center_local is None or env.require_grasp_orientation
+    telemetry_valid = (torch.isfinite(torch.cat((actual.position, actual.quaternion), dim=-1)).all()
+                       & torch.isfinite(opening).all() & torch.isfinite(angle_error).all())
+    if not orientation_required:
+        telemetry_valid &= (torch.linalg.vector_norm(actual.quaternion, dim=-1) > 0).all()
+    if not telemetry_valid.item():
+        raise RuntimeError("Grasp tracking received invalid pose or gripper telemetry")
+    orientation_valid = (angle_error <= 0.35).all() if orientation_required else True
+    valid = (position_error <= 0.02).all() & orientation_valid & (opening > 0.001).all()
     if not valid.item():
         robot = env.scene["robot"]
         finger_ids, _ = robot.find_joints(env.cfg.actions.gripper_action.joint_names)
         tcp_position = env.scene["ee_frame"].data.target_pos_w[0, 0]
         object_position = env.scene["object"].data.root_pos_w[0]
-        raise RuntimeError(
+        raise GoalNotReached(
             "Grasp lost: object moved relative to the TCP "
             f"(position={position_error.max().item():.4f}m, "
             f"xyz={(actual.position - expected.position)[0].tolist()}, "
@@ -437,10 +397,11 @@ def _move_object_pose(env, app, planner, action, desired, label, *, repeat_facto
                       goal_for_duration=None, settle_seconds=None,
                       allow_gripper_contact=True):
     """Plan a hand pose that preserves the measured rigid grasp transform."""
-    hand_goal = _object_pose_hand_goal(env, desired)
+    grasp = _tcp_object_pose(env)
+    hand_goal = _object_pose_hand_goal(env, desired, grasp=grasp)
     hand_goal_for_duration = (
         None if goal_for_duration is None else
-        lambda duration: _object_pose_hand_goal(env, goal_for_duration(duration))
+        lambda duration: _object_pose_hand_goal(env, goal_for_duration(duration), grasp=grasp)
     )
     _plan_pose(env, app, planner, action, hand_goal, label,
                allow_gripper_contact=allow_gripper_contact, repeat_factor=repeat_factor,
@@ -452,41 +413,42 @@ def _make_pose_controller(env):
     """Create the shared absolute-pose DLS controller for local contact motions."""
     from isaaclab.controllers import DifferentialIKController, DifferentialIKControllerCfg
 
-    return DifferentialIKController(
+    controller = DifferentialIKController(
         DifferentialIKControllerCfg(command_type="pose", use_relative_mode=False, ik_method="dls"),
         num_envs=env.num_envs, device=env.device,
     )
+    robot = env.scene["robot"]
+    arm = env.action_manager.get_term("arm_action")
+    joint_ids, _ = robot.find_joints(arm.cfg.joint_names, preserve_order=arm.cfg.preserve_order)
+    hand_id = robot.find_bodies("panda_hand")[0][0]
+    body_index = hand_id - 1 if robot.is_fixed_base else hand_id
+    columns = joint_ids if robot.is_fixed_base else [index + 6 for index in joint_ids]
+    controller.robot_binding = (robot, joint_ids, hand_id, body_index, columns)
+    return controller
 
 
 def _servo_hand_pose(env, app, controller, action, hand_goal, *, center_joints=False, max_joint_step=0.08,
-                     joint_margin=0.0):
+                     joint_margin=ARM_LIMIT_MARGIN_RAD):
     """Execute one bounded local IK step using the live PhysX hand Jacobian."""
     from benchmark.backends.gsmini.execution import step_env
 
     arm = env.action_manager.get_term("arm_action")
     action[:, :arm.action_dim] = arm.position_actions(_hand_pose_joint_target(
-        env, controller, hand_goal, center_joints=center_joints,
+        controller, hand_goal, center_joints=center_joints,
         max_joint_step=max_joint_step, joint_margin=joint_margin))
     step_env(env, app, action)
 
 
-def _hand_pose_joint_target(env, controller, hand_goal, *, center_joints=False, max_joint_step=0.08,
-                            joint_margin=0.0):
+def _hand_pose_joint_target(controller, hand_goal, *, center_joints=False, max_joint_step=0.08,
+                            joint_margin=ARM_LIMIT_MARGIN_RAD, centering_gain=0.05):
     """Return arm joint targets for one bounded local IK step using the live PhysX hand Jacobian."""
+    import numpy as np
     import torch
     from curobo.types import Pose
     from isaaclab.utils.math import matrix_from_quat, quat_inv
+    from scipy.optimize import lsq_linear
 
-    robot = env.scene["robot"]
-    arm = env.action_manager.get_term("arm_action")
-    binding = getattr(env, "_pose_servo_binding", None)
-    if binding is None or binding[0] is not robot or binding[1] is not arm:
-        joint_ids, _ = robot.find_joints(arm.cfg.joint_names, preserve_order=arm.cfg.preserve_order)
-        hand_id = robot.find_bodies("panda_hand")[0][0]
-        body_index = hand_id - 1 if robot.is_fixed_base else hand_id
-        columns = joint_ids if robot.is_fixed_base else [index + 6 for index in joint_ids]
-        binding = env._pose_servo_binding = (robot, arm, joint_ids, hand_id, body_index, columns)
-    _, _, joint_ids, hand_id, body_index, columns = binding
+    robot, joint_ids, hand_id, body_index, columns = controller.robot_binding
     jacobian = robot.root_physx_view.get_jacobians()[:, body_index, :, columns].clone()
     rotation = matrix_from_quat(quat_inv(robot.data.root_quat_w))
     jacobian[:, :3] = rotation @ jacobian[:, :3]
@@ -498,22 +460,29 @@ def _hand_pose_joint_target(env, controller, hand_goal, *, center_joints=False, 
     controller.set_command(torch.cat((hand_goal.position, hand_goal.quaternion), dim=-1))
     delta = controller.compute(actual.position, actual.quaternion, jacobian, current) - current
     limits = robot.data.soft_joint_pos_limits[:, joint_ids]
-    if joint_margin:
-        limits = limits + limits.new_tensor([joint_margin, -joint_margin])
     if center_joints:
-        projector = torch.eye(len(joint_ids), device=env.device)[None] - torch.linalg.pinv(jacobian) @ jacobian
-        centering = (limits[:, :, 0] + limits[:, :, 1]) / 2 - current
-        null_step = 0.05 * (projector @ centering[:, :, None]).squeeze(-1)
-        primary = current + delta
-        room = torch.where(null_step > 0, limits[:, :, 1] - primary,
-                           primary - limits[:, :, 0])
-        fraction = torch.where(null_step.abs() > 1e-12,
-                               room / null_step.abs().clamp_min(1e-12), torch.ones_like(null_step))
-        scale = fraction.amin(dim=-1, keepdim=True).clamp(0.0, 1.0)
-        inside = ((primary >= limits[:, :, 0]) & (primary <= limits[:, :, 1])).all(dim=-1, keepdim=True)
-        # Scale the whole nullspace step: clipping individual joints moves the TCP.
-        delta += torch.where(inside, scale, 0.0) * null_step
+        center = (limits.mean(dim=-1) - current).unsqueeze(-1)
+        delta += centering_gain * (center - torch.linalg.pinv(jacobian) @ (jacobian @ center)).squeeze(-1)
     if not torch.isfinite(delta).all():
         raise RuntimeError("Local IK produced a non-finite joint command")
     delta *= max_joint_step / delta.abs().amax(dim=-1, keepdim=True).clamp_min(max_joint_step)
-    return torch.maximum(torch.minimum(current + delta, limits[:, :, 1]), limits[:, :, 0])
+    lower = (limits[..., 0] + joint_margin - current).clamp_min(-max_joint_step)
+    upper = (limits[..., 1] - joint_margin - current).clamp_max(max_joint_step)
+    # A feasible proposed step already has zero residual. At an active bound,
+    # redistribute its Cartesian motion over the other joints.
+    constrained = ((delta < lower) | (delta > upper)).any(dim=-1)
+    for i in constrained.nonzero().flatten().tolist():
+        lo, hi = lower[i].double().cpu().numpy(), upper[i].double().cpu().numpy()
+        if np.any(lo > hi):
+            raise RuntimeError("Local IK cannot reach the joint margin within one control step")
+        matrix = np.vstack((jacobian[i].cpu().numpy(), 0.01 * np.eye(len(joint_ids))))
+        free = lo < hi
+        step = lo.copy()
+        if free.any():
+            desired = matrix @ delta[i].cpu().numpy() - matrix[:, ~free] @ step[~free]
+            result = lsq_linear(matrix[:, free], desired, bounds=(lo[free], hi[free]), method="bvls")
+            if not result.success:
+                raise RuntimeError(f"Bounded local IK failed: {result.message}")
+            step[free] = result.x
+        delta[i] = delta.new_tensor(step)
+    return current + delta

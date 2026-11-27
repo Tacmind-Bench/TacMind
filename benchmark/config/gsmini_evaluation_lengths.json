@@ -3,8 +3,10 @@
   "control_hz": 20,
   "margin_steps": 100,
   "sources": {
-    "core": "bench100_20261027T001852Z collection summaries, 100 successful episodes per task; remapped to catalog v2",
-    "extra": "extra100_final_20261028 selection, one accepted successful episode per task; catalog v3"
+    "core": "Control-step counts from 100 successful expert episodes per task where no other source is specified, mapped by task name.",
+    "extra": "Control-step counts from one accepted expert episode per Extra task where no other source is specified.",
+    "wiping": "Expert recordings at Extra19 seeds 0–2 and Extra20 seed 0, verified by full open-loop replay.",
+    "banana_2": "Expert recordings at Extra29 seeds 0–2 after centering the fruit, verified by full open-loop replay."
   },
   "tasks": {
     "tac_precision": [
@@ -89,10 +91,11 @@
       },
       {
         "task_name": "select_cylinder_with_most_circumferential_threads",
-        "episodes": 100,
-        "min_recorded_steps": 331,
-        "max_recorded_steps": 354,
-        "max_seed": 27
+        "source": "Six target ranks with suspended probes, verified by independent open-loop replay.",
+        "episodes": 6,
+        "min_recorded_steps": 136,
+        "max_recorded_steps": 584,
+        "max_seed": 0
       },
       {
         "task_name": "select_wave_service_token",
@@ -345,16 +348,16 @@
       },
       {
         "task_name": "wipe_bottle",
-        "episodes": 1,
-        "min_recorded_steps": 534,
-        "max_recorded_steps": 534,
-        "max_seed": 0
+        "episodes": 3,
+        "min_recorded_steps": 2100,
+        "max_recorded_steps": 2178,
+        "max_seed": 1
       },
       {
         "task_name": "wipe_whiteboard",
         "episodes": 1,
-        "min_recorded_steps": 557,
-        "max_recorded_steps": 557,
+        "min_recorded_steps": 728,
+        "max_recorded_steps": 728,
         "max_seed": 0
       },
       {
@@ -415,10 +418,10 @@
       },
       {
         "task_name": "cutting_slice_banana_2",
-        "episodes": 1,
-        "min_recorded_steps": 598,
-        "max_recorded_steps": 598,
-        "max_seed": 0
+        "episodes": 3,
+        "min_recorded_steps": 597,
+        "max_recorded_steps": 608,
+        "max_seed": 1
       },
       {
         "task_name": "cutting_slice_banana_5",

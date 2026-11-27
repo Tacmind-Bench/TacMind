@@ -82,7 +82,7 @@
       "benchmark/backends/gsmini/LICENSE.RoboLab": {
         "source": "LICENSE"
       },
-      "benchmark/backends/gsmini/streaming_hdf5_handler.py": {
+      "benchmark/backends/gsmini/episode_writer.py": {
         "source": "robolab/core/logging/streaming_hdf5_handler.py"
       }
     },
@@ -94,7 +94,13 @@
     "environment": "tacmind",
     "installed_version": "0.8.0.post1.dev43",
     "repository": "https://github.com/NVlabs/curobo.git",
-    "source_checkout_commit": "78fd485fa82d9b9a063fb4985e371814587e666a"
+    "source_checkout_commit": "78fd485fa82d9b9a063fb4985e371814587e666a",
+    "patches": [
+      {
+        "file": "benchmark/config/patches/curobo-78fd485-attachment.patch",
+        "sha256": "020dd3b593c6425f229f7a3e0ab91e96eb7a3166a822fd6e7dabbd1cdeb53e13"
+      }
+    ]
   },
   "lerobot": {
     "distribution": "lerobot",

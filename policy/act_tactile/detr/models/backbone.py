@@ -6,10 +6,9 @@ import torch
 import torchvision
 from torch import nn
 from torchvision.models._utils import IntermediateLayerGetter
-from typing import List, Literal
-from pathlib import Path
+from typing import Literal
 
-from ..util.misc import NestedTensor, is_main_process
+from ..util.misc import is_main_process
 
 from .position_encoding import build_position_encoding
 
@@ -41,6 +40,9 @@ class FrozenBatchNorm2d(torch.nn.Module):
                                                              unexpected_keys, error_msgs)
 
     def forward(self, x):
+        if x.dtype in (torch.bfloat16, torch.float16):
+            return torch.nn.functional.batch_norm(x, self.running_mean, self.running_var,
+                                                  self.weight, self.bias, training=False, eps=1e-5)
         # move reshapes to the beginning
         # to make it fuser-friendly
         w = self.weight.reshape(1, -1, 1, 1)
@@ -53,66 +55,51 @@ class FrozenBatchNorm2d(torch.nn.Module):
         return x * scale + bias
 
 
+def _feature_maps(backbone, intermediate):
+    layers = {"layer1": "0", "layer2": "1", "layer3": "2", "layer4": "3"} if intermediate else {"layer4": "0"}
+    return IntermediateLayerGetter(backbone, return_layers=layers)
+
+
+def _with_positions(maps, position_embedding):
+    features = list(maps.values())
+    return features, [position_embedding(x).to(x.dtype) for x in features]
+
+
 class BackboneBase(nn.Module):
 
-    def __init__(self, backbone: nn.Module, train_backbone: bool, num_channels: int, return_interm_layers: bool):
+    def __init__(self, backbone: nn.Module, num_channels: int, return_interm_layers: bool):
         super().__init__()
-        # for name, parameter in backbone.named_parameters(): # only train later layers # TODO do we want this?
-        #     if not train_backbone or 'layer2' not in name and 'layer3' not in name and 'layer4' not in name:
-        #         parameter.requires_grad_(False)
-        if return_interm_layers:
-            return_layers = {"layer1": "0", "layer2": "1", "layer3": "2", "layer4": "3"}
-        else:
-            return_layers = {'layer4': "0"}
-        self.body = IntermediateLayerGetter(backbone, return_layers=return_layers)
+        self.body = _feature_maps(backbone, return_interm_layers)
         self.num_channels = num_channels
 
     def forward(self, tensor):
-        xs = self.body(tensor)
-        return xs
-        # out: Dict[str, NestedTensor] = {}
-        # for name, x in xs.items():
-        #     m = tensor_list.mask
-        #     assert m is not None
-        #     mask = F.interpolate(m[None].float(), size=x.shape[-2:]).to(torch.bool)[0]
-        #     out[name] = NestedTensor(x, mask)
-        # return out
+        return self.body(tensor)
 
 
 class Backbone(BackboneBase):
     """ResNet backbone with frozen BatchNorm."""
 
-    def __init__(self, name: str, train_backbone: bool, return_interm_layers: bool, dilation: bool):
-        backbone = getattr(torchvision.models,
-                           name)(replace_stride_with_dilation=[False, False, dilation],
-                                 pretrained=is_main_process(),
-                                 norm_layer=FrozenBatchNorm2d)  # pretrained # TODO do we want frozen batch_norm??
+    def __init__(self, name: str, return_interm_layers: bool, dilation: bool, *, pretrained=True):
+        weights = None
+        if pretrained and is_main_process():
+            weights = torchvision.models.get_model_weights(name).IMAGENET1K_V1
+        backbone = getattr(torchvision.models, name)(replace_stride_with_dilation=[False, False, dilation],
+                                                    weights=weights, norm_layer=FrozenBatchNorm2d)
         num_channels = 512 if name in ('resnet18', 'resnet34') else 2048
-        super().__init__(backbone, train_backbone, num_channels, return_interm_layers)
+        super().__init__(backbone, num_channels, return_interm_layers)
 
 
 class Joiner(nn.Sequential):
-
     def __init__(self, backbone, position_embedding):
         super().__init__(backbone, position_embedding)
 
-    def forward(self, tensor_list: NestedTensor):
-        xs = self[0](tensor_list)
-        out: List[NestedTensor] = []
-        pos = []
-        for name, x in xs.items():
-            out.append(x)
-            # position encoding
-            pos.append(self[1](x).to(x.dtype))
-
-        return out, pos
+    def forward(self, images):
+        return _with_positions(self[0](images), self[1])
 
 
-def build_backbone(args):
+def build_backbone(args, *, pretrained=True):
     position_embedding = build_position_encoding(args)
-    train_backbone = args.lr_vision_backbone > 0
-    return_interm_layers = args.masks
-    backbone = Backbone(args.backbone, train_backbone, return_interm_layers, args.dilation)
+    backbone = Backbone(args.backbone, args.masks, args.dilation, pretrained=pretrained)
     model = Joiner(backbone, position_embedding)
     model.num_channels = backbone.num_channels
     return model
@@ -120,50 +107,32 @@ def build_backbone(args):
 class TactileBackbone(nn.Module):
     """ResNet backbone with frozen BatchNorm."""
 
-    def __init__(self, name: str, ckpt: str, tac_names:list[str], train_backbone: bool, return_interm_layers: bool, position_embedding, tactile_type:Literal['feat', 'full']='feat'):
+    def __init__(self, name: str, ckpt: str | None, return_interm_layers: bool,
+                 position_embedding, tactile_type: Literal['feat', 'full'], *, hidden_dim: int = 512):
         super().__init__()
-        
-        self.train_backbone = train_backbone
-        if return_interm_layers:
-            return_layers = {"layer1": "0", "layer2": "1", "layer3": "2", "layer4": "3"}
-        else:
-            return_layers = {'layer4': "0"}
 
-        from .network import Tactile
-
-        self.tac_names = tac_names
         self.num_channels = 512 if name in ('resnet18', 'resnet34') else 2048
-        backbone = Tactile(backbone='resnet18', supervise=[
-            'marker', 'rgb', 'marked_rgb', 'pose', 'depth'
-        ], latent_dims=self.num_channels, norm_layer=FrozenBatchNorm2d)
-        if ckpt and Path(ckpt).exists():
-            backbone.load_state_dict(torch.load(ckpt, weights_only=True))
+        backbone = torchvision.models.resnet18(num_classes=self.num_channels, norm_layer=FrozenBatchNorm2d)
+        if ckpt:
+            weights = torch.load(ckpt, map_location="cpu", weights_only=True)
+            backbone.load_state_dict({key.removeprefix("backbone."): value for key, value in weights.items()
+                                      if key.startswith("backbone.")})
 
         self.tactile_type = tactile_type
         if self.tactile_type == 'feat':
-            self.backbone = backbone.backbone
-            self.position_embedding = nn.Embedding(1, 512)
+            self.backbone = backbone
+            self.position_embedding = nn.Embedding(1, hidden_dim)
         else:
-            self.backbone = IntermediateLayerGetter(backbone.backbone, return_layers=return_layers)
+            self.backbone = _feature_maps(backbone, return_interm_layers)
             self.position_embedding = position_embedding
  
     def forward(self, x):
-        feat, pos = [], []
+        features = self.backbone(x)
         if self.tactile_type == 'full':
-            xs = self.backbone(x) # dict of feature maps [N, 512, 8, 8]
-            for name, x in xs.items():
-                feat.append(x)
-                pos.append(self.position_embedding(x).to(x.dtype))
-        else:
-            xs = self.backbone(x) # [N, 512]
-            feat.append(xs.unsqueeze(2).unsqueeze(3)) # [N, 512, 1, 1]
-            pos.append(self.position_embedding.weight.unsqueeze(-1).unsqueeze(-1)) # [1, 512, 1, 1]
-        return feat, pos
+            return _with_positions(features, self.position_embedding)
+        return [features[:, :, None, None]], [self.position_embedding.weight[:, :, None, None]]
 
 def build_tactile_backbone(args):
-    train_backbone = args.lr_tactile_backbone > 0
-    return_interm_layers = args.tactile_masks
-    tactile_type = args.tactile_type if hasattr(args, 'tactile_type') else 'feat'
     position_embedding = build_position_encoding(args)
-    backbone = TactileBackbone(args.tactile_backbone, args.tactile_ckpt, args.tactile_names, train_backbone, return_interm_layers, position_embedding, tactile_type)
-    return backbone
+    return TactileBackbone(args.tactile_backbone, args.tactile_ckpt,
+                          args.tactile_masks, position_embedding, args.tactile_type, hidden_dim=args.hidden_dim)

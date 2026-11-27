@@ -19,13 +19,21 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: Install build dependencies
+        run: python -m pip install 'setuptools>=77' wheel
+      - name: Check public source and documentation
         run: |
-          python -m pip install 'setuptools>=77' wheel
-          python -m pip install --no-deps --no-build-isolation -e .
-      - name: Check documentation and conversion commands
-        run: |
+          local_files=$(git ls-files -- test tests tmp dev reports logs outputs runs checkpoints tensorboard wandb data \
+            .agents .aws .codex policy/openpi/.github policy/openpi/CONTRIBUTING.md \
+            ':(glob)**/tests/**' ':(glob)**/test_*.py' ':(glob)**/*_test.py' ':(glob)**/conftest.py' \
+            ':(glob)**/.pre-commit-config.yaml' ':(glob)**/.idea/**' ':(glob)**/.vscode/**' \
+            ':(glob)**/assets/demo/**' ':(glob)**/index_cache.json' \
+            ':(glob)**/*.log' ':(glob)**/*.log.*' ':(glob)**/events.out.tfevents.*' \
+            ':(glob)**/wandb/**' ':(glob)**/checkpoints/**' ':(glob)**/*.ckpt' ':(glob)**/*.safetensors')
+          if [ -n "$local_files" ]; then
+            printf 'Local files tracked in the public source tree:\n%s\n' "$local_files"
+            exit 1
+          fi
           python -m benchmark.tools.documentation
-          tacmind learning convert --config examples/learning/convert_precision0.json --dry-run
       - name: Build and exercise the installed wheel outside the checkout
         run: |
           python -m pip wheel --no-deps --no-build-isolation --wheel-dir tmp/wheels .
@@ -35,8 +43,12 @@ jobs:
           "$GITHUB_WORKSPACE/tmp/wheel-env/bin/tacmind" --help
           "$GITHUB_WORKSPACE/tmp/wheel-env/bin/tacmind" catalog --suite precision
           "$GITHUB_WORKSPACE/tmp/wheel-env/bin/tacmind" collect --help
+          "$GITHUB_WORKSPACE/tmp/wheel-env/bin/python" -m benchmark.expert.collection_queue --help
+          "$GITHUB_WORKSPACE/tmp/wheel-env/bin/tacmind" replay --help
           "$GITHUB_WORKSPACE/tmp/wheel-env/bin/tacmind" learning evaluate --help
-          "$GITHUB_WORKSPACE/tmp/wheel-env/bin/tacmind" learning evaluate --help-advanced
+          "$GITHUB_WORKSPACE/tmp/wheel-env/bin/tacmind" learning convert \
+            --config "$GITHUB_WORKSPACE/examples/learning/convert_precision0.json" --dry-run
+          "$GITHUB_WORKSPACE/tmp/wheel-env/bin/python" -m benchmark.tools.curobo_patch --help
           "$GITHUB_WORKSPACE/tmp/wheel-env/bin/python" - <<'PY'
           import json
           from pathlib import Path
@@ -45,13 +57,12 @@ jobs:
           import policy
 
           root = Path(policy.__file__).parent
-          for relative in ("act_tactile/detr/models/detr_vae.py",
-                           "act_tactile/detr/models/backbone.py",
-                           "act_tactile/detr/util/misc.py",
-                           "act_tactile/LICENSE", "act_tactile/LICENSE.UniVTAC",
-                           "act_tactile/detr/LICENSE"):
-              if not (root / relative).is_file():
-                  raise SystemExit(f"Installed policy resource missing: {relative}")
+          for variant in ("act", "act_tactile"):
+              for relative in ("models/detr_vae.py", "models/backbone.py", "util/misc.py",
+                               "LICENSE", "LICENSE.ACT", "LICENSE.UniVTAC"):
+                  resource = root / variant / "detr" / relative
+                  if not resource.is_file():
+                      raise SystemExit(f"Installed policy resource missing: {resource.relative_to(root)}")
           for kind in policy.POLICY_TYPES:
               relative = f"{kind}/config.json" if kind in ("act", "diffusion") else f"configs/{kind}.json"
               result = subprocess.run([sys.executable, "-m", "benchmark", "learning", "train", "--config",

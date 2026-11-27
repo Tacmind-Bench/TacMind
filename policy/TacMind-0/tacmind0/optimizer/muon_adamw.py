@@ -1,12 +1,12 @@
 """Muon for Action Expert matrices and AdamW for all other parameters."""
 
-import inspect
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
+from torch.optim._functional import adamw
 
 _MUON_SHAPE = "_tacmind0_muon_shape"
 _MUON_NAME = "_tacmind0_muon_name"
@@ -128,18 +128,6 @@ def zeropower_via_newtonschulz5(
     return update.T if transposed else update
 
 
-def _load_adamw_functional():
-    try:
-        from torch.optim.adamw import adamw
-    except ImportError:
-        from torch.optim._functional import adamw
-    return adamw
-
-
-_ADAMW_FUNCTIONAL = _load_adamw_functional()
-_ADAMW_ARGUMENTS = inspect.signature(_ADAMW_FUNCTIONAL).parameters
-
-
 def _call_adamw_functional(
     param: torch.Tensor,
     grad: torch.Tensor,
@@ -147,31 +135,27 @@ def _call_adamw_functional(
     group: dict,
 ) -> None:
     beta1, beta2 = group["betas"]
-    kwargs = {
-        "amsgrad": False,
-        "beta1": float(beta1),
-        "beta2": float(beta2),
-        "lr": float(group["lr"]),
-        "weight_decay": float(group.get("weight_decay", 0.0) or 0.0),
-        "eps": float(group["eps"]),
-        "maximize": False,
-        "foreach": False,
-        "capturable": False,
-        "differentiable": False,
-        "fused": False,
-        "grad_scale": None,
-        "found_inf": None,
-        "has_complex": False,
-    }
-    kwargs = {key: value for key, value in kwargs.items() if key in _ADAMW_ARGUMENTS}
-    _ADAMW_FUNCTIONAL(
+    adamw(
         [param],
         [grad],
         [state["exp_avg"]],
         [state["exp_avg_sq"]],
         [],
         [state["step"]],
-        **kwargs,
+        amsgrad=False,
+        beta1=float(beta1),
+        beta2=float(beta2),
+        lr=float(group["lr"]),
+        weight_decay=float(group["weight_decay"]),
+        eps=float(group["eps"]),
+        maximize=False,
+        foreach=False,
+        capturable=False,
+        differentiable=False,
+        fused=False,
+        grad_scale=None,
+        found_inf=None,
+        has_complex=False,
     )
 
 
@@ -235,78 +219,48 @@ class MuonAdamW(torch.optim.Optimizer):
         }
         super().__init__(groups, defaults)
         self._muon_shard_plan_cache: dict[int, list[MuonShardPlan]] = {}
-        self._normalize_param_groups()
 
     def _normalize_param_groups(self) -> None:
         for group in self.param_groups:
-            for key, value in self.defaults.items():
-                group.setdefault(key, value)
-            if not group.get("use_muon", False):
+            if not group["use_muon"]:
                 continue
 
-            shapes = group.get("muon_shapes") or group.pop("muon_matrix_shapes", None)
-            names = group.get("muon_names")
-            infos = group.pop("muon_param_infos", None)
-            if shapes is None and infos is not None:
-                shapes = []
-                for info in infos:
-                    if isinstance(info, dict):
-                        shapes.append(info["matrix_shape"])
-                    elif hasattr(info, "matrix_shape"):
-                        shapes.append(info.matrix_shape)
-                    else:
-                        shapes.append(info[1])
-            if names is None and infos is not None:
-                names = [
-                    (
-                        info.get("name")
-                        if isinstance(info, dict)
-                        else getattr(info, "name", None)
-                    )
-                    for info in infos
-                ]
-            if shapes is None or len(shapes) != len(group["params"]):
+            shapes = group["muon_shapes"]
+            names = group["muon_names"]
+            if len(shapes) != len(group["params"]):
                 raise RuntimeError("Muon parameter metadata does not match parameters.")
+            if len(names) != len(shapes):
+                raise RuntimeError("Muon parameter names do not match parameters.")
             group["muon_shapes"] = [
                 tuple(int(dim) for dim in shape) for shape in shapes
             ]
-            names = list(names or [None] * len(shapes))
-            if len(names) != len(shapes):
-                raise RuntimeError("Muon parameter names do not match parameters.")
-            group["muon_names"] = names
+            group["muon_names"] = list(names)
 
     @staticmethod
     def _state_for_param(param: torch.Tensor, state: dict) -> dict:
-        if "momentum_buffer" in state:
-            state.setdefault("exp_avg", state.pop("momentum_buffer"))
-        if "step" not in state:
+        moments = ("exp_avg", "exp_avg_sq")
+        if not state:
             state["step"] = torch.zeros((), dtype=torch.float32, device=param.device)
-        elif not torch.is_tensor(state["step"]):
-            state["step"] = torch.tensor(
-                float(state["step"]), dtype=torch.float32, device=param.device
-            )
-        else:
-            if state["step"].numel() != 1:
-                raise RuntimeError("Optimizer step state must contain one value.")
-            state["step"] = (
-                state["step"]
-                .detach()
-                .to(device=param.device, dtype=torch.float32)
-                .reshape(())
-            )
-
-        for key in ("exp_avg", "exp_avg_sq"):
-            value = state.get(key)
-            if value is None:
+            for key in moments:
                 state[key] = torch.zeros_like(
                     param, dtype=torch.float32, memory_format=torch.preserve_format
                 )
-            elif value.dtype != torch.float32 or value.device != param.device:
+            return state
+
+        step = state["step"]
+        if not torch.is_tensor(step) or step.numel() != 1:
+            raise RuntimeError("Optimizer step state must be a single-value tensor.")
+        state["step"] = (
+            step.detach().to(device=param.device, dtype=torch.float32).reshape(())
+        )
+        for key in moments:
+            value = state[key]
+            if value.dtype != torch.float32 or value.device != param.device:
                 state[key] = value.to(device=param.device, dtype=torch.float32)
         return state
 
     def load_state_dict(self, state_dict: dict) -> None:
-        """Load current, legacy TacMind0, or compatible Dexbotic optimizer state."""
+        """Restore the native MuonAdamW optimizer state."""
         super().load_state_dict(state_dict)
         self._normalize_param_groups()
         for group in self.param_groups:
@@ -324,7 +278,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 loss = closure()
 
         for group in self.param_groups:
-            if group.get("use_muon", False):
+            if group["use_muon"]:
                 self._muon_step(group)
             else:
                 self._adamw_step(group)

@@ -20,19 +20,26 @@ def main(argv=None):
         command.add_argument('--config', required=True)
         command.add_argument('--dry-run', action='store_true', help='Preview without executing')
     train.add_argument('--resume', action='store_true',
-                       help="Resume ACT/DP using the checkpoint's saved train_config.json")
+                       help='Resume ACT, Diffusion Policy or distributed ACT Tactile')
     commands.add_parser('evaluate', help='Evaluate a checkpoint using its recorded backend')
     args = parser.parse_args(arguments)
     if args.command in ('train', 'prepare'):
         from policy.training import run
         return run(args, parser)
     from benchmark.learning.config import ConversionConfig
-    config = ConversionConfig.from_file(args.config)
+    try:
+        config = ConversionConfig.from_file(args.config)
+    except (OSError, TypeError, ValueError) as error:
+        parser.error(str(error))
     if args.dry_run:
         print(json.dumps(config.to_dict(), indent=2))
         return
     from benchmark.learning.data import convert_dataset
-    print(f'Converted {convert_dataset(config)} frames: {config.dataset_root}')
+    try:
+        frames = convert_dataset(config)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    print(f'Converted {frames} frames: {config.dataset_root}')
 
 
 if __name__ == '__main__':

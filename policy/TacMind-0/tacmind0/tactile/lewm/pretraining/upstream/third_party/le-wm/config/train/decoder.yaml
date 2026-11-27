@@ -6,7 +6,6 @@ defaults:
 output_name: lewm_decoder_libero
 seed: 3072
 img_size: 224
-train_split: 0.9
 num_workers: 6
 latent_dim: 384
 wm_ckpt: lewm/weights.pt

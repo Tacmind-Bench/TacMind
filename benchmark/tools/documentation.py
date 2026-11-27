@@ -1,5 +1,6 @@
 """Check maintained documentation's local Markdown links without network access."""
 import re
+from functools import cache
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -34,9 +35,9 @@ def prose(path):
             yield number, line
 
 
-def anchors(path):
+def _anchors(lines):
     result, counts = set(), {}
-    for _, line in prose(path):
+    for _, line in lines:
         if heading := re.match(r"^#{1,6}\s+(.+?)\s*#*\s*$", line):
             title = re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", heading.group(1))
             slug = re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
@@ -47,14 +48,24 @@ def anchors(path):
     return result
 
 
-def check_links(root=ROOT):
+def check_links(root):
     """Return errors, link count and document count for TacMind-maintained guides."""
     root = Path(root).resolve()
     documents = sorted({path for pattern in PATTERNS for path in root.glob(pattern)})
     errors, checked = [], 0
-    anchor_cache = {}
+
+    @cache
+    def read_prose(path):
+        return tuple(prose(path))
+
+    @cache
+    def document_anchors(path):
+        return _anchors(read_prose(path))
+
+    resolve = cache(Path.resolve)
+    exists = cache(Path.exists)
     for document in documents:
-        for number, line in prose(document):
+        for number, line in read_prose(document):
             targets = re.findall(r"!?\[[^]]*\]\(([^)]+)\)", line)
             targets += re.findall(
                 r'<(?:a|img)\b[^>]*?\s(?:href|src)\s*=\s*["\']([^"\']+)["\']',
@@ -64,15 +75,12 @@ def check_links(root=ROOT):
                 if parsed.scheme or parsed.netloc:
                     continue
                 checked += 1
-                path = (document.parent / unquote(parsed.path)).resolve() if parsed.path else document
+                path = resolve(document.parent / unquote(parsed.path)) if parsed.path else document
                 error = None
-                if not path.exists():
+                if not exists(path):
                     error = "missing target"
-                elif parsed.fragment and path.suffix == ".md":
-                    if path not in anchor_cache:
-                        anchor_cache[path] = anchors(path)
-                    if unquote(parsed.fragment) not in anchor_cache[path]:
-                        error = "missing heading anchor"
+                elif parsed.fragment and path.suffix == ".md" and unquote(parsed.fragment) not in document_anchors(path):
+                    error = "missing heading anchor"
                 if error:
                     errors.append(f"{document.relative_to(root)}:{number}: {error}: {target}")
     return errors, checked, len(documents)

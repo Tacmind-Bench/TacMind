@@ -17,8 +17,8 @@ from typing import Any
 import torch
 from torch import nn
 
-from tacbenchhub.data.tactile_history_video import HISTORY_FRAMES
 from tacbenchhub.models.lewm.mosaic_posemb import (
+    HISTORY_FRAMES,
     _encoder_image_patch_size,
     _vit_hidden_size,
     mosaic_patch_ids,

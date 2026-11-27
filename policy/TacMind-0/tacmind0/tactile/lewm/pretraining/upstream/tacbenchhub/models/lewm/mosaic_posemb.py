@@ -18,7 +18,7 @@ with multi-directional projections inside each tactile cell.  The
 ``canonical_spiral_rope`` mode additionally mirrors the right finger's local
 X coordinate into a shared tactile frame.
 
-Default ``model.mosaic_posemb=false``. See ``docs/lewm_wm_experiments.md``.
+Default ``model.mosaic_posemb=false``.
 
 The ``mosaic_cell_mask`` wrapper keeps the full RGB+marker Mosaic as input,
 then randomly retains a fixed number of complete 4x4 Mosaic cells after
@@ -35,13 +35,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from tacbenchhub.data.tactile_history_video import (
-    GRID_COLS,
-    GRID_ROWS,
-    HISTORY_FRAMES,
-    SIDE_COLS,
-)
-
+GRID_COLS = 4
+GRID_ROWS = 4
+HISTORY_FRAMES = 8
+SIDE_COLS = 2
 N_FINGERS = 2
 N_CELLS = GRID_ROWS * GRID_COLS
 SPIRAL_DIRECTIONS = 8
@@ -1788,94 +1785,3 @@ def _resolve_vit_embeddings(encoder: nn.Module) -> tuple[nn.Module, nn.Module]:
     raise TypeError(
         "mosaic_posemb requires a ViT with .embeddings or .model.embeddings"
     )
-
-
-def cell_index(
-    finger: int,
-    slot: int,
-    *,
-    grid_cols: int = GRID_COLS,
-    side_cols: int = SIDE_COLS,
-) -> int:
-    """Raster index of one mosaic cell (row-major 4x4)."""
-    row, local_col = divmod(int(slot), int(side_cols))
-    col = int(finger) * int(side_cols) + local_col
-    return row * int(grid_cols) + col
-
-
-def run_wrap_readout_ablation(
-    *,
-    mosaic_posemb: bool,
-    seed: int = 0,
-    steps: int = 200,
-    batch_size: int = 64,
-    dim: int = 32,
-    lr: float = 5e-3,
-) -> dict[str, float]:
-    """CPU proxy: query L2 identity after shuffling the 4x4 raster each batch.
-
-    Keys are frozen 2D raster embeddings plus optional finger/slot ids. The
-    query is L2's finger/slot (treatment) or a free vector (2D-only). Lower
-    MSE with ``mosaic_posemb=True`` means those ids retrieve the cell. Not a
-    JEPA score.
-    """
-    torch.manual_seed(int(seed))
-    n_cells = GRID_ROWS * GRID_COLS
-    pos_2d = nn.Embedding(n_cells, dim)
-    nn.init.normal_(pos_2d.weight, std=0.02)
-    pos_2d.weight.requires_grad_(False)
-    finger_emb = nn.Embedding(N_FINGERS, dim)
-    slot_emb = nn.Embedding(HISTORY_FRAMES, dim)
-    free_query = nn.Parameter(torch.zeros(dim))
-    nn.init.normal_(free_query, std=0.02)
-    if mosaic_posemb:
-        nn.init.normal_(finger_emb.weight, std=0.02)
-        nn.init.normal_(slot_emb.weight, std=0.02)
-        params: list[nn.Parameter] = list(finger_emb.parameters()) + list(
-            slot_emb.parameters()
-        )
-    else:
-        nn.init.zeros_(finger_emb.weight)
-        nn.init.zeros_(slot_emb.weight)
-        finger_emb.weight.requires_grad_(False)
-        slot_emb.weight.requires_grad_(False)
-        params = [free_query]
-    optim = torch.optim.Adam(params, lr=float(lr))
-    finger_ids, slot_ids = mosaic_patch_ids(GRID_COLS, patch_size=1)
-    target_cell = cell_index(0, 2)
-    scale = dim**-0.5
-    last = 0.0
-
-    def _batch(n: int) -> tuple[torch.Tensor, torch.Tensor]:
-        content = torch.randn(n, n_cells, dim)
-        perm = torch.stack([torch.randperm(n_cells) for _ in range(n)])
-        raster_pos = torch.arange(n_cells).unsqueeze(0).expand(n, -1)
-        placed = content.gather(1, perm.unsqueeze(-1).expand(-1, -1, dim))
-        keys = pos_2d(raster_pos)
-        keys = keys + finger_emb(finger_ids[perm]) + slot_emb(slot_ids[perm])
-        if mosaic_posemb:
-            query = finger_emb.weight[0] + slot_emb.weight[2]
-        else:
-            query = free_query
-        scores = torch.matmul(keys, query) * scale
-        attn = torch.softmax(scores, dim=-1)
-        pred = torch.matmul(attn.unsqueeze(1), placed).squeeze(1)
-        return pred, content[:, target_cell]
-
-    for _ in range(int(steps)):
-        pred, target = _batch(int(batch_size))
-        loss = torch.nn.functional.mse_loss(pred, target)
-        optim.zero_grad(set_to_none=True)
-        loss.backward()
-        optim.step()
-        last = float(loss.detach())
-    with torch.no_grad():
-        pred, target = _batch(256)
-        eval_loss = float(torch.nn.functional.mse_loss(pred, target))
-    return {
-        "mosaic_posemb": float(bool(mosaic_posemb)),
-        "train_mse": last,
-        "eval_mse": eval_loss,
-        "seed": float(seed),
-        "steps": float(steps),
-    }

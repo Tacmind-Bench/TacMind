@@ -6,7 +6,6 @@ from pathlib import Path
 from tacmind0.constants.robot import ActionMode
 from tacmind0.model.modeling import TacMind0Config
 from tacmind0.runtime.experiment import BaseExperiment
-from tacmind0.tac_frs.stream import StreamSessions
 
 from .config import TacMind0DataConfig, TacMind0ModelConfig, TacMind0TrainerConfig
 from .contracts import CONTRACT, validate_contract
@@ -47,17 +46,9 @@ class TacMind0Experiment(BaseExperiment):
         self.inference_config.output_action_dim = contract["output_action_dim"]
         self.inference_config.image_prompts = list(contract["image_prompts"])
 
-    def _prepare_training_contract(self) -> dict:
-        from transformers.trainer_utils import get_last_checkpoint
-
-        output = Path(self.trainer_config.output_dir)
-        latest = get_last_checkpoint(str(output)) if output.is_dir() else None
-        if latest is not None:
-            # The parent Trainer resumes this same checkpoint. Build the model and
-            # dataset from its contract before reading data or loading any weights.
-            self.model_config.model_name_or_path = latest
-            # Resume the encoder saved with the optimizer, not the external
-            # initialization selected for the start of the original run.
+    def _prepare_training_contract(self, resume_from_checkpoint: str | None) -> dict:
+        if resume_from_checkpoint is not None:
+            self.model_config.model_name_or_path = resume_from_checkpoint
             self.model_config.replace_tactile_encoder = False
         self._restore_checkpoint_contract(self.model_config.model_name_or_path)
         contract = {
@@ -71,19 +62,33 @@ class TacMind0Experiment(BaseExperiment):
         validate_contract({**CONTRACT, **contract})
         return contract
 
-    def _initialize_train(self):
-        contract = self._prepare_training_contract()
-        super()._initialize_train()
+    def _initialize_train(self, *, resume_from_checkpoint, normalization_workers):
+        contract = self._prepare_training_contract(resume_from_checkpoint)
+        super()._initialize_train(
+            resume_from_checkpoint=resume_from_checkpoint,
+            normalization_workers=normalization_workers,
+        )
         self.model.config.tactile_config.update(contract)
 
     def _initialize_inference_runtime(self):
-        self._restore_checkpoint_contract(self.model_config.model_name_or_path)
-        super()._initialize_inference_runtime()
+        service = self.inference_config
         path = Path(self.model_config.model_name_or_path)
-        if (path / "tac_frs.json").is_file():
-            from tacmind0.tac_frs.model import TacFRS
+        with service.tac_frs_sessions.lock:
+            service.tac_frs_runtime = None
+            service.tac_frs_sessions.entries.clear()
+            self._restore_checkpoint_contract(path)
+            super()._initialize_inference_runtime()
+            if (path / "tac_frs.json").is_file():
+                from tacmind0.tac_frs.model import TacFRS
 
-            self.inference_config.tac_frs_runtime = TacFRS.load(
-                path, self.inference_config.device
-            )
-            self.inference_config.tac_frs_sessions = StreamSessions()
+                service.tac_frs_runtime = TacFRS.load(path, service.device)
+
+    def inference(self) -> None:
+        from flask import Flask
+
+        self._initialize_inference_runtime()
+        service = self.inference_config
+        app = Flask(__name__)
+        app.add_url_rule("/v1/infer", "v1_infer", service._infer, methods=["POST"])
+        app.add_url_rule("/v1/tac_frs/release", "tac_frs_release", service._release_tac_frs, methods=["POST"])
+        app.run(host="0.0.0.0", port=service.port, debug=False, threaded=False)

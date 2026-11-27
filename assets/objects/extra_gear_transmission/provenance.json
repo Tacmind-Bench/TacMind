@@ -80,7 +80,6 @@
       "relative_path": "objects/factory_gear_large/factory_gear_large.usd"
     },
     "pa12_material_datasheet": {
-      "relative_path": "objects/extra_gear_transmission/pa12_material_source.pdf",
       "url": "https://www.tth.com/hubfs/Website/PDFs/HP%20Material%20Data%20Sheets/HP%20PA%2012%20Material%20Data%20Sheet.pdf?hsLang=en",
       "usage": "HP manufacturer publication 4AA6-4895EEP, November 2017; typical solid-part density 1.01 g/cm3, ASTM D792. Mirror hosts the manufacturer PDF; knob geometry is independently engineered."
     }

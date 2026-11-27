@@ -7,6 +7,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from io import BytesIO
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -20,7 +21,7 @@ import tacmind0.data.normalize as normalize
 from tacmind0.constants.precision import (
     FP32_MIXED_PRECISION_POLICY,
 )
-from tacmind0.constants.robot import ROBOT_STATE_DESCS, RobotType
+from tacmind0.constants.robot import ROBOT_STATE_DESCS, RobotStateDesc, RobotType
 from tacmind0.data.augmentations import (
     NoAugmentationPipeline,
 )
@@ -42,6 +43,9 @@ from tacmind0.model.operations import (
     tacmind0_autocast,
 )
 
+if TYPE_CHECKING:
+    from tacmind0.tac_frs.model import TacFRS
+
 
 @dataclass
 class BaseInferenceConfig:
@@ -52,6 +56,11 @@ class BaseInferenceConfig:
         default_factory=lambda: ["Head", "Left wrist", "Right wrist"]
     )
 
+    def __post_init__(self):
+        self.default_robot_type: str | None = None
+        self.default_state_desc: list[RobotStateDesc | str] | None = None
+        self.tac_frs_runtime: TacFRS | None = None
+
     @staticmethod
     def _norm_vector_dim(stats: normalize.NormStats, field_name: str) -> int:
         for key in ("q01", "q99", "mean", "std", "min", "max"):
@@ -59,10 +68,6 @@ class BaseInferenceConfig:
             if values is not None:
                 return int(np.asarray(values).size)
         raise ValueError(f"Cannot infer normalization dimension for {field_name!r}.")
-
-    def _request_default(self, name: str, fallback=None):
-        value = getattr(self, name, fallback)
-        return fallback if value is None else value
 
     def _initialize(
         self,
@@ -82,10 +87,6 @@ class BaseInferenceConfig:
 
         self.use_absolute_action = use_absolute_action
         self.last_model_latency_sec = None
-        self.default_robot_type = self._request_default("default_robot_type")
-        self.default_state_desc = self._request_default("default_state_desc")
-        self.default_speed = str(self._request_default("default_speed", "0.5"))
-        self.default_control_mode = self._request_default("default_control_mode")
         model.eval()
         self.model = model
         model.to(self.device)
@@ -178,7 +179,7 @@ class BaseInferenceConfig:
 
     def _supported_robot_types(self) -> list[str]:
         supported = [robot_type.value for robot_type in ROBOT_STATE_DESCS]
-        default_robot_type = self._request_default("default_robot_type")
+        default_robot_type = self.default_robot_type
         if default_robot_type is not None and default_robot_type not in supported:
             supported.append(default_robot_type)
         return supported
@@ -221,27 +222,17 @@ class BaseInferenceConfig:
         return state
 
     def _resolve_state_desc(self, robot_type: str | None):
-        default_robot_type = self._request_default("default_robot_type")
-        default_state_desc = self._request_default("default_state_desc")
-        if robot_type is None:
-            return default_state_desc
+        if robot_type is None or (
+            robot_type == self.default_robot_type and self.default_state_desc is not None
+        ):
+            return self.default_state_desc
 
         try:
-            robot_type_enum = RobotType(robot_type)
-        except ValueError as exc:
-            if robot_type == default_robot_type and default_state_desc is not None:
-                return default_state_desc
+            return ROBOT_STATE_DESCS[RobotType(robot_type)]
+        except (KeyError, ValueError) as exc:
             raise ValueError(
                 f"Unsupported robot_type {robot_type!r}. Supported: {self._supported_robot_types()}"
             ) from exc
-
-        if robot_type_enum in ROBOT_STATE_DESCS:
-            return ROBOT_STATE_DESCS[robot_type_enum]
-        if robot_type == default_robot_type and default_state_desc is not None:
-            return default_state_desc
-        raise ValueError(
-            f"Unsupported robot_type {robot_type!r}. Supported: {self._supported_robot_types()}"
-        )
 
     def _prepare_model_input(
         self,
@@ -259,19 +250,7 @@ class BaseInferenceConfig:
                 f"image_prompts={self.image_prompts!r}, got {len(images)}."
             )
 
-        robot_type = (
-            self._request_default("default_robot_type")
-            if robot_type is None
-            else str(robot_type)
-        )
-        speed = str(
-            self._request_default("default_speed", "0.5") if speed is None else speed
-        )
-        default_control_mode = self._request_default("default_control_mode")
-        if control_mode is None:
-            control_mode = default_control_mode
-        else:
-            control_mode = str(control_mode)
+        robot_type = self.default_robot_type if robot_type is None else str(robot_type)
         state_desc = self._resolve_state_desc(robot_type)
         if self.use_absolute_action and state_desc is None:
             raise ValueError(
@@ -283,13 +262,12 @@ class BaseInferenceConfig:
 
         return {
             "images": images,
-            "history_images": [],
             "prompt": "" if text is None else str(text),
             "state": state,
             "meta_data": {
                 "robot_type": robot_type,
-                "speed": speed,
-                "control_mode": control_mode,
+                "speed": None if speed is None else str(speed),
+                "control_mode": None if control_mode is None else str(control_mode),
                 "state_desc": state_desc,
             },
         }
@@ -321,13 +299,7 @@ class BaseInferenceConfig:
             "token_type_ids": model_input["token_type_ids"],
             "diffusion_steps": self.diffusion_steps,
             "action_mask": action_mask,
-            "history_pixel_values": model_input.get("history_pixel_values"),
-            "history_mask": model_input.get("history_mask"),
-            **(
-                {"tactile_pixel_values": model_input["tactile_pixel_values"]}
-                if "tactile_pixel_values" in model_input
-                else {}
-            ),
+            "tactile_pixel_values": model_input.get("tactile_pixel_values"),
         }
         reference_action = data.get("reference_action")
         if reference_action is not None:
@@ -347,7 +319,7 @@ class BaseInferenceConfig:
         )
         with precision_context:
             if data.get("sampling_mode") == "tac_frs":
-                runtime = getattr(self, "tac_frs_runtime", None)
+                runtime = self.tac_frs_runtime
                 if runtime is None:
                     raise ValueError("Checkpoint does not contain Tac-FRS weights")
                 with torch.no_grad():
@@ -508,12 +480,15 @@ class BaseInferenceConfig:
         if not isinstance(images_raw, dict):
             raise ValueError("observation.images must be a JSON object")
 
+        image_slots = [
+            (self._parse_image_slot(slot), slot, image_b64)
+            for slot, image_b64 in images_raw.items()
+        ]
+        image_slots.sort(key=lambda item: item[0])
         images = []
-        sorted_images = sorted(
-            images_raw.items(), key=lambda item: self._parse_image_slot(item[0])
-        )
-        for expected_slot, (slot, image_b64) in enumerate(sorted_images, start=1):
-            parsed_slot = self._parse_image_slot(slot)
+        for expected_slot, (parsed_slot, slot, image_b64) in enumerate(
+            image_slots, start=1
+        ):
             if parsed_slot != expected_slot:
                 raise ValueError(
                     "observation.images slots must be contiguous 1-based "
@@ -539,11 +514,8 @@ class BaseInferenceConfig:
             control_mode=observation.get("control_mode"),
         )
 
-        tactile_config = getattr(
-            self.model.config, "tactile_config", None
-        )
         marker = observation.get("tactile_history")
-        if tactile_config is not None:
+        if self.model.config.tactile_config is not None:
             from tacmind0.tactile.preprocessing import prepare_history
 
             if not isinstance(marker, dict) or set(marker) != {"left", "right"}:
@@ -569,11 +541,12 @@ class BaseInferenceConfig:
             raise ValueError("Tactile input supplied to a vision-only checkpoint")
         return data
 
-    def _infer(self):
+    def _infer(self, body: dict | None = None):
         try:
-            body = request.get_json(force=True)
-            if not isinstance(body, dict):
-                raise ValueError("request body must be a JSON object")
+            if body is None:
+                body = request.get_json(force=True)
+                if not isinstance(body, dict):
+                    raise ValueError("request body must be a JSON object")
 
             reference_action = self._apply_v1_sampling(body.get("sampling"))
             t0 = time.monotonic()

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import argparse
 from collections import deque
+from functools import cache
 import json
 import math
 import os
@@ -14,51 +14,120 @@ import sys
 import tempfile
 import time
 
-from benchmark.expert.capabilities import BACKENDS, ENVIRONMENT_TASK_IDS, SUITES, process_reuse_supported, supported_task_ids
+from benchmark import ROOT
 from benchmark.backends.gsmini.recording import EPISODE_COMPRESSION
+from benchmark.catalog import extra_collection_traits, get_task_identity
+from benchmark.expert.capabilities import process_reuse_supported
+from benchmark.expert.recordings import (
+    COLLECTION_REPORT_FORMAT, episode_filename, episode_from_job, reject_episode,
+    write_collection_manifest,
+)
 from benchmark.io import write_json
 
 
-ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_TIMEOUT_SECONDS = {"gsmini": 600.}
+DEFAULT_TIMEOUT_SECONDS = 600.
 EXTRA_TIMEOUT_SECONDS = 3600.
 EXTRA_SCENE_TIMEOUT_SECONDS = 10800.
 RESTART_GRACE_SECONDS = 30.
 
 
-def write_collection_report(path, report):
-    """Keep saved recording and log paths relative to their summary."""
+def task_identity(suite, task_id):
+    """Resolve a collection CLI task against the current catalog."""
+    return get_task_identity(f"tac_{suite}", task_id)
+
+
+def map_report_paths(rows, convert):
+    """Update job file references in place, translating each distinct path once."""
+    convert = cache(convert)
+    for row in rows:
+        for key in ("output", "log", "failed_output"):
+            if key in row:
+                row[key] = convert(row[key])
+
+
+def _require_report_format(document, path):
+    actual = document.get("format") if isinstance(document, dict) else None
+    if actual != COLLECTION_REPORT_FORMAT:
+        raise ValueError(f"{path}: expected {COLLECTION_REPORT_FORMAT}, got {actual!r}")
+
+
+def read_collection_report(path):
+    """Resolve v3 launch command references and episode paths."""
     path = Path(path)
-    rows = [{key: os.path.relpath(value, path.parent)
-             if key in ("output", "log", "failed_output") else value
-             for key, value in row.items()} for row in report["jobs"]]
-    write_json(path, {**report, "jobs": rows})
+    report = json.loads(path.read_text())
+    _require_report_format(report, path)
+    commands = report.pop("commands", None)
+    rows = report.get("jobs")
+    if not isinstance(commands, list) or not isinstance(rows, list):
+        raise ValueError(f"{path}: expected commands and jobs lists")
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError(f"{path}: expected each job to be an object")
+        if "command" in row:
+            raise ValueError(f"{path}: job commands must reference the commands table by command_id")
+        if "command_id" in row:
+            index = row.pop("command_id")
+            if type(index) is not int or not 0 <= index < len(commands):
+                raise ValueError(f"Invalid command_id {index!r} in {path}")
+            row["command"] = commands[index]
+    map_report_paths(rows, lambda value: str((path.parent / value).resolve()))
+    return report
 
 
-def default_timeout(jobs, backend="gsmini"):
+def write_collection_report(path, report):
+    """Save each distinct launch command once and publish per-task manifests."""
+    path = Path(path)
+    _require_report_format(report, path)
+    directory = path.parent
+    rows = [job.copy() for job in report["jobs"]]
+    map_report_paths(rows, lambda value: os.path.relpath(value, directory))
+    tasks = {}
+    commands = {}
+    command_ids = {}
+    for row in rows:
+        if "command" in row:
+            command = row.pop("command")
+            # Jobs in a batch share the same argument list. Hash its contents once.
+            identity_key = id(command)
+            if identity_key not in command_ids:
+                command_ids[identity_key] = commands.setdefault(tuple(command), len(commands))
+            row["command_id"] = command_ids[identity_key]
+        suite = row["suite"].removeprefix("tac_")
+        task = suite, row["task_id"]
+        if task not in tasks:
+            tasks[task] = ({"suite": f"tac_{suite}", "task_id": row["task_id"]}, [])
+        identity, episodes = tasks[task]
+        identity["task_name"] = row["task_name"]
+        if row["status"] == "success":
+            episodes.append(episode_from_job(row, path))
+    if not tasks and "suite" in report:
+        tasks[(report["suite"].removeprefix("tac_"), report["task_id"])] = (
+            {key: report[key] for key in ("suite", "task_id", "task_name")}, [])
+    write_json(path, {**report, "commands": list(commands), "jobs": rows})
+    for (suite, task_id), (identity, episodes) in tasks.items():
+        manifest = directory / ("collection.json" if len(tasks) == 1 else f"{suite}{task_id}.collection.json")
+        write_collection_manifest(manifest, identity, episodes)
+
+
+def default_timeout(jobs, *, verify_replay=True):
     """Allow long rendered Extra scene episodes without changing simulation limits."""
-    timeout = DEFAULT_TIMEOUT_SECONDS[backend]
-    for job in jobs:
-        if not isinstance(job, dict) or job.get("suite") != "extra":
+    timeout = DEFAULT_TIMEOUT_SECONDS
+    for task_id in {job["task_id"] for job in jobs if job["suite"] == "extra"}:
+        tabletop, has_source = extra_collection_traits(task_id)
+        if tabletop:
             continue
-        if job.get("task_id") not in ENVIRONMENT_TASK_IDS["extra"][backend]:
-            continue
-        task_timeout = (EXTRA_SCENE_TIMEOUT_SECONDS if job.get("task_id", -1) >= 21
-                        else EXTRA_TIMEOUT_SECONDS)
+        task_timeout = EXTRA_SCENE_TIMEOUT_SECONDS if has_source else EXTRA_TIMEOUT_SECONDS
         timeout = max(timeout, task_timeout)
-    return timeout
+    return 2 * timeout if verify_replay else timeout
 
 
-def _command(job, output, *, backend="gsmini"):
-    command = [sys.executable, "-u", "-m", "benchmark.expert.collect",
-               "--suite", job["suite"], "--backend", backend,
-               "--task-id", str(job["task_id"]), "--seed", str(job["seed"]),
-               "--headless", "--device", "cuda:0", "--output", str(output)]
-    return command
+def _command(job):
+    return [sys.executable, "-u", "-m", "benchmark.expert.collect", "--suite", job["suite"],
+            "--task-id", str(job["task_id"]), "--seed", str(job["seed"]),
+            "--headless", "--device", "cuda:0", "--output", job["output"]]
 
 
-def _job_stem(job):
-    return f"{job['suite']}{job['task_id']}_seed{job['seed']:03d}"
+_PHYSX_GPU_ERROR = b"PhysX error: GPU "
 
 
 def _fatal_simulator_error(content):
@@ -67,49 +136,97 @@ def _fatal_simulator_error(content):
                     b"CUDA error: misaligned address"):
         if message in content:
             return message.decode()
-    for line in content.splitlines():
-        prefix = b"PhysX error: GPU "
-        if prefix in line and b"fail to launch" in line:
-            return (prefix + line.partition(prefix)[2]).decode(errors="replace")
+    if _PHYSX_GPU_ERROR in content:
+        for line in content.splitlines():
+            if _PHYSX_GPU_ERROR in line and b"fail to launch" in line:
+                return (_PHYSX_GPU_ERROR + line.partition(_PHYSX_GPU_ERROR)[2]).decode(errors="replace")
     return None
 
 
-def _restart_requested(worker):
-    return (worker.get("stop_reason") == "environment_restart"
-            and "active_seed" in worker and worker["active_seed"] is None
-            and bool(worker.get("jobs")) and worker["jobs"][-1].get("status") == "failed")
+class _WorkerProgress:
+    """Track the worker's report and the portion of its log already published."""
 
+    def __init__(self, output):
+        self.path = Path(output).with_suffix(".worker.json")
+        self.version = None
+        self.report = None
+        self.completed = 0
+        self.last_progress = time.monotonic()
+        self.restart_requested = False
+        self.log_offset = 0
+        self.scan_tail = b""
+        self.fatal_error = None
+        self.saw_physx_error = False
 
-def _save_worker_log(output_dir, row, log):
-    log.flush()
-    offset = getattr(log, "_saved_bytes", 0)
-    end = os.fstat(log.fileno()).st_size
-    if offset == end and row["status"] == "running":
-        return getattr(log, "_fatal_error", None)
-    with (output_dir / "collection.log").open("ab") as combined:
-        combined.write(f"\n=== {_job_stem(row)}: {row['status']} ===\n".encode())
-        # pread leaves the shared worker write offset untouched. Bound memory
-        # and only copy bytes not already published by an earlier poll.
-        while offset < end:
-            content = os.pread(log.fileno(), min(64 * 1024, end - offset), offset)
-            if not content:
-                break
-            combined.write(content)
-            scan = getattr(log, "_scan_tail", b"") + content
-            log._fatal_error = getattr(log, "_fatal_error", None) or _fatal_simulator_error(scan)
-            log._scan_tail = scan[-128:]
-            offset += len(content)
-        combined.write(b"\n")
-    log._saved_bytes = offset
-    return getattr(log, "_fatal_error", None)
+    def refresh(self):
+        try:
+            stat = self.path.stat()
+            version = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            if version != self.version:
+                self.report = json.loads(self.path.read_text())
+                self.version = version
+        except FileNotFoundError:
+            self.version = None
+            self.report = None
 
+    def poll(self):
+        previous = self.version
+        self.refresh()
+        if self.version == previous:
+            return
+        if self.version is None:
+            self.restart_requested = False
+            return
+        worker = self.report
+        entries = worker["jobs"]
+        self.restart_requested = (worker["stop_reason"] == "environment_restart"
+                                  and worker["active_seed"] is None
+                                  and bool(entries) and entries[-1]["status"] == "failed")
+        if len(entries) > self.completed:
+            self.completed = len(entries)
+            self.last_progress = time.monotonic()
+            return entries
 
-def _recording_frames(output):
-    """Read the saved episode length for the collection summary."""
-    import h5py
+    def save_log(self, output_dir, row, log):
+        log.flush()
+        end = os.fstat(log.fileno()).st_size
+        if self.log_offset == end and row["status"] == "running":
+            return self.fatal_error
+        with (output_dir / "collection.log").open("ab") as combined:
+            combined.write(f"\n=== {Path(row['output']).stem}: {row['status']} ===\n".encode())
+            while self.log_offset < end:
+                # pread leaves the worker's write offset untouched.
+                content = os.pread(log.fileno(), min(64 * 1024, end - self.log_offset), self.log_offset)
+                if not content:
+                    break
+                combined.write(content)
+                scan = self.scan_tail + content
+                self.fatal_error = self.fatal_error or _fatal_simulator_error(scan)
+                # The two parts of a PhysX diagnostic can span multiple chunks.
+                self.saw_physx_error = self.saw_physx_error or _PHYSX_GPU_ERROR in scan
+                self.scan_tail = scan[-128:]
+                self.log_offset += len(content)
+            combined.write(b"\n")
+        return self.fatal_error
 
-    with h5py.File(output, "r") as dataset:
-        return len(dataset["data/demo_0/actions"])
+    def seed_diagnostics(self, log):
+        log.flush()
+        # The worker publishes active_seed before logging an episode start,
+        # even when a crash or quota leaves the rest of the batch unreported.
+        if (self.report is not None and not self.fatal_error and not self.saw_physx_error
+                and self.log_offset == os.fstat(log.fileno()).st_size):
+            return None, {}
+        log.seek(0)
+        current_seed, errors = None, {}
+        for line in log:
+            if line.startswith(b"[EPISODE_START] "):
+                try:
+                    current_seed = int(line.split()[1])
+                except (ValueError, IndexError):
+                    current_seed = None
+            if fatal := _fatal_simulator_error(line):
+                errors[current_seed] = fatal
+        return current_seed, errors
 
 
 def _stop(process):
@@ -130,213 +247,172 @@ def _stop(process):
     process.wait()
 
 
-def _reject_output(row):
-    output = Path(row["output"])
-    if output.is_file():
-        failed = output.with_suffix(".hdf5.failed")
-        output.rename(failed)
-        row["failed_output"] = str(failed)
+def _reject_job(row, status, error, error_type):
+    row.update(status=status, error=error, error_type=error_type)
+    if failed := reject_episode(row["output"]):
+        row["failed_output"] = failed
 
 
 def collect_parallel(jobs, output_dir: Path, *, workers: int = 2, timeout: float | None = None,
                      camera_resolution=None,
-                     episodes_per_worker: int | None = None, backend: str = "gsmini",
-                     success_target: int | None = None, progress=None, vision_crf: int = 0):
-    jobs = [dict(suite=job["suite"], task_id=job["task_id"], seed=job.get("seed", 0)) for job in jobs]
-    if len({_job_stem(job) for job in jobs}) != len(jobs):
+                     episodes_per_worker: int | None = None,
+                     success_target: int | None = None, progress=None, vision_crf: int = 0,
+                     verify_replay: bool = True) -> dict:
+    requested_jobs = jobs
+    jobs, task_names = [], {}
+    for job in requested_jobs:
+        key = (job["suite"], job["task_id"])
+        if key not in task_names:
+            task_names[key] = task_identity(*key)["task_name"]
+        jobs.append(dict(suite=job["suite"], task_id=job["task_id"], seed=job["seed"],
+                         task_name=task_names[key]))
+    if len({(job["suite"], job["task_id"], job["seed"]) for job in jobs}) != len(jobs):
         raise ValueError("Duplicate jobs would write to the same episode output")
-    timeout = default_timeout(jobs, backend) if timeout is None else timeout
-    if type(workers) is not int or workers < 1 or not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("Workers must be positive and timeout must be finite and positive")
-    reusable = all(
-        process_reuse_supported(job["suite"], job["task_id"]) for job in jobs)
+    if jobs and workers < 1:
+        raise ValueError("Nonempty collection requires at least one worker")
+    if timeout is None:
+        timeout = default_timeout(jobs, verify_replay=verify_replay)
     if episodes_per_worker is None:
-        episodes_per_worker = max(len(jobs), 1) if reusable else 1
-    if type(episodes_per_worker) is not int or episodes_per_worker < 1:
-        raise ValueError("Episodes per worker must be a positive integer")
-    if success_target is not None and (workers != 1
-            or type(success_target) is not int or not 1 <= success_target <= len(jobs)
-            or episodes_per_worker < len(jobs) or len(jobs) < 2
-            or len({(job["suite"], job["task_id"]) for job in jobs}) != 1):
-        raise ValueError("A success target requires one worker with all seeds of one task")
+        episodes_per_worker = (max(len(jobs), 1)
+                               if all(process_reuse_supported(*key) for key in task_names) else 1)
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True)  # An exclusive run directory prevents overwrites and collisions.
     started = time.monotonic()
-    report = {"backend": backend, "workers": workers, "timeout_seconds": timeout,
+    report = {"format": COLLECTION_REPORT_FORMAT,
+              "backend": "gsmini", "workers": workers, "timeout_seconds": timeout,
               "compression": EPISODE_COMPRESSION, "vision_crf": vision_crf,
-              "episodes_per_worker": episodes_per_worker, "jobs": []}
+              "episodes_per_worker": episodes_per_worker, "jobs": jobs}
     report["timeout_scope"] = "episode"
     if success_target is not None:
         report["success_target"] = success_target
     for job in jobs:
-        stem = _job_stem(job)
-        report["jobs"].append({**job, "status": "queued",
-                               "output": str(output_dir / f"{stem}.hdf5"),
-                               "log": str(output_dir / "collection.log")})
+        job.update(status="queued", log=str(output_dir / "collection.log"),
+                   output=str(output_dir / episode_filename(job["suite"], job["task_id"], job["seed"])))
 
     def save():
         report["elapsed_seconds"] = time.monotonic() - started
         write_collection_report(output_dir / "summary.json", report)
 
-    def finish(indices, process, log, elapsed, terminal, fatal_error=None):
-        records, error = {}, f"Worker exited with code {process.returncode}; see collection.log"
-        active_seed = None
-        restart_requested = False
+    def finish(worker, terminal, *, stop, elapsed=None, fatal_error=None):
+        process, log, batch = active[worker]
+        if stop:
+            _stop(process)
+            worker.refresh()  # The worker may publish one last report during shutdown.
         if terminal == "timed_out":
-            error = f"Worker exceeded {timeout:g} seconds"
+            error, error_type = f"Worker exceeded {timeout:g} seconds", "TimeoutError"
         elif terminal == "cancelled":
-            error = "Worker cancelled"
+            elapsed = time.monotonic() - started - batch[0]["started_seconds"]
+            error, error_type = "Worker cancelled", "InterruptedError"
+        else:
+            error, error_type = f"Worker exited with code {process.returncode}; see collection.log", "RuntimeError"
         if fatal_error:
             error = f"Unrecoverable simulator error: {fatal_error}"
-        grouped = len(indices) > 1
-        if grouped:
-            path = Path(report["jobs"][indices[0]]["output"]).with_suffix(".worker.json")
-            try:
-                worker = json.loads(path.read_text())
-                records = {entry["seed"]: entry for entry in worker["jobs"]}
-                active_seed = worker.get("active_seed")
-                restart_requested = _restart_requested(worker)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                error = f"Cannot read completed worker results: {exc}"
-        log.flush()
-        log.seek(0)
-        fatal_errors, current_seed = {}, None
-        for line in log:
-            if line.startswith(b"[EPISODE_START] "):
-                try:
-                    current_seed = int(line.split()[1])
-                except (ValueError, IndexError):
-                    current_seed = None
-            if fatal := _fatal_simulator_error(line):
-                fatal_errors[current_seed] = fatal
-        for index in indices:
-            row = report["jobs"][index]
-            if success_target is not None and row["seed"] not in records:
-                # Retain an interrupted attempt, but do not consume unstarted
-                # seeds after a quota, failure limit, crash or shutdown.
-                if (row["seed"] not in (active_seed, current_seed)
-                        and (records or index != indices[0])):
+        if worker.report is None:
+            records, active_seed = {}, None
+            error = f"Worker exited without an episode report: {error}"
+        else:
+            records = {entry["seed"]: entry for entry in worker.report["jobs"]}
+            active_seed = worker.report["active_seed"]
+        current_seed, fatal_errors = worker.seed_diagnostics(log)
+        missing = {"status": terminal, "error": error, "error_type": error_type, "elapsed_seconds": elapsed}
+        for row in batch:
+            seed = row["seed"]
+            unstarted = (seed not in records and seed not in (active_seed, current_seed)
+                         and (bool(records) or row is not batch[0]))
+            if unstarted:
+                if success_target is not None:
+                    # A quota worker leaves unstarted seeds for later attempts.
                     row["status"] = "skipped"
                     continue
-            if (grouped and row["seed"] not in records
-                    and (process.returncode == 0 or restart_requested or fatal_error)
-                    and row["seed"] not in (active_seed, current_seed)
-                    and (records or index != indices[0])
-                    and success_target is None
-                    and terminal == "failed"
-                    and (fatal_error or any(r["status"] == "failed" for r in records.values()))):
-                row["status"] = "queued"
-                pending.append(index)
-                continue
-            entry = records.get(row["seed"], {"status": terminal, "error": error}) if grouped else (
-                {"status": "success"} if process.returncode == 0 and terminal == "failed" and not fatal_error else
-                {"status": terminal, "error": error})
+                if terminal != "cancelled":
+                    row["status"] = "queued"
+                    pending.append(row)
+                    continue
+            entry = records.get(seed, missing)
+            if fatal := fatal_errors.get(seed, fatal_errors.get(None)):
+                entry = {**entry, "status": "failed", "error": f"Unrecoverable simulator error: {fatal}",
+                         "error_type": "RuntimeError"}
             row.update(status=entry["status"], returncode=process.returncode,
-                       elapsed_seconds=entry.get("elapsed_seconds", elapsed))
-            if fatal := fatal_errors.get(row["seed"], fatal_errors.get(None)):
-                row.update(status="failed", error=f"Unrecoverable simulator error: {fatal}")
-                entry = {**entry, "error": row["error"]}
+                       elapsed_seconds=entry["elapsed_seconds"])
             if row["status"] == "success":
-                try:
-                    row["frames"] = _recording_frames(Path(row["output"]))
-                except (OSError, ValueError, KeyError, TypeError) as exc:
-                    row.update(status="failed", error=str(exc))
+                row["frames"] = entry["frames"]
             else:
-                row["error"] = entry.get("error", error)
-            if row["status"] != "success":
-                _reject_output(row)
+                _reject_job(row, entry["status"], entry["error"], entry["error_type"])
             print(f"[DONE] {row['suite']} {row['task_id']} seed={row['seed']}: {row['status']}", flush=True)
-        _save_worker_log(output_dir, report["jobs"][indices[0]], log)
+        worker.save_log(output_dir, batch[0], log)
+        log.close()
 
-    active, pending = {}, deque(range(len(jobs)))
-    published, last_progress = {}, {}
+    active, pending = {}, deque(jobs)
     environment = {**os.environ, "HEADLESS": "1", "LIVESTREAM": "0"}
     try:
         save()
         while pending or active:
             while pending and len(active) < workers:
                 size = min(episodes_per_worker, math.ceil(len(pending) / (workers - len(active))))
-                indices = [pending.popleft()]
-                first = jobs[indices[0]]
-                while (len(indices) < size and pending
-                       and (jobs[pending[0]]["suite"], jobs[pending[0]]["task_id"])
-                       == (first["suite"], first["task_id"])):
-                    indices.append(pending.popleft())
-                index = indices[0]
-                row = report["jobs"][index]
+                first = pending.popleft()
+                batch = [first]
+                task = first["suite"], first["task_id"]
+                while (len(batch) < size and pending
+                       and (pending[0]["suite"], pending[0]["task_id"]) == task):
+                    batch.append(pending.popleft())
                 log = tempfile.TemporaryFile(mode="w+b")
+                worker = _WorkerProgress(first["output"])
                 try:
-                    command = _command(jobs[index], Path(row["output"]))
-                    if len(indices) > 1:
-                        command += ["--additional-seeds", *(str(jobs[i]["seed"]) for i in indices[1:])]
+                    command = _command(first)
+                    if len(batch) > 1:
+                        command += ["--additional-seeds", *(str(row["seed"]) for row in batch[1:])]
                     if success_target is not None:
                         command += ["--success-target", str(success_target)]
                     if camera_resolution is not None:
                         command += ["--camera-resolution", *map(str, camera_resolution)]
                     if vision_crf:
                         command += ["--vision-crf", str(vision_crf)]
+                    command.append("--verify-replay" if verify_replay else "--no-verify-replay")
                     process = subprocess.Popen(command, cwd=ROOT, env=environment,
                                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 except Exception as error:
-                    for i in indices:
-                        report["jobs"][i].update(status="failed", error=str(error))
-                        _reject_output(report["jobs"][i])
-                    _save_worker_log(output_dir, row, log)
+                    for row in batch:
+                        _reject_job(row, "failed", str(error), "RuntimeError")
+                    worker.save_log(output_dir, first, log)
                     log.close()
+                else:
+                    for row in batch:
+                        row.update(status="running", pid=process.pid, command=command,
+                                   started_seconds=time.monotonic() - started)
+                    active[worker] = (process, log, batch)
+                    print(f"[START] {first['suite']} {first['task_id']} seed={first['seed']}", flush=True)
+                if pending or active:
                     save()
-                    continue
-                for i in indices:
-                    report["jobs"][i].update(status="running", pid=process.pid, command=command,
-                                            started_seconds=time.monotonic() - started)
-                active[index] = (process, log, indices)
-                last_progress[index] = time.monotonic()
-                print(f"[START] {row['suite']} {row['task_id']} seed={row['seed']}", flush=True)
-                save()
-            for index, (process, log, indices) in list(active.items()):
-                row = report["jobs"][index]
-                elapsed = time.monotonic() - started - row["started_seconds"]
+            for worker, (process, log, batch) in list(active.items()):
+                first = batch[0]
+                elapsed = time.monotonic() - started - first["started_seconds"]
                 code = process.poll()
-                restart_requested = False
-                if len(indices) > 1:
-                    path = Path(row["output"]).with_suffix(".worker.json")
-                    try:
-                        worker = json.loads(path.read_text())
-                        entries = worker["jobs"]
-                        restart_requested = _restart_requested(worker)
-                    except (OSError, ValueError, KeyError):
-                        entries = []
-                    if len(entries) > published.get(index, 0):
-                        published[index] = len(entries)
-                        last_progress[index] = time.monotonic()
-                        if progress is not None:
-                            by_seed = {entry["seed"]: entry for entry in entries}
-                            progress([{**report["jobs"][i], **by_seed[jobs[i]["seed"]]}
-                                      for i in indices if jobs[i]["seed"] in by_seed])
-                waiting = time.monotonic() - last_progress[index] if len(indices) > 1 else elapsed
+                entries = worker.poll()
+                if entries and progress is not None:
+                    by_seed = {entry["seed"]: entry for entry in entries}
+                    progress([{**row, **by_seed[row["seed"]]} for row in batch if row["seed"] in by_seed])
+                waiting = time.monotonic() - worker.last_progress
                 # The failed attempt is already durable and no episode is in
                 # flight. Give Kit a short teardown grace, not another episode.
-                restart_due = restart_requested and waiting > RESTART_GRACE_SECONDS
-                fatal_error = _save_worker_log(output_dir, row, log)
-                if code is None and waiting <= timeout and not fatal_error and not restart_due:
+                restart_due = worker.restart_requested and waiting > RESTART_GRACE_SECONDS
+                fatal_error = worker.save_log(output_dir, first, log)
+                running = code is None
+                can_wait = not fatal_error and not restart_due
+                if running and waiting <= timeout and can_wait:
                     continue
-                if code is None:
-                    if restart_due:
-                        print(f"[RESTART] {_job_stem(row)}: failed-session teardown exceeded "
-                              f"{RESTART_GRACE_SECONDS:g} seconds", flush=True)
-                    _stop(process)
-                finish(indices, process, log, elapsed,
-                       "timed_out" if code is None and not fatal_error and not restart_due else "failed", fatal_error)
-                log.close()
-                del active[index]
-                save()
+                if running and restart_due:
+                    print(f"[RESTART] {Path(first['output']).stem}: failed-session teardown exceeded "
+                          f"{RESTART_GRACE_SECONDS:g} seconds", flush=True)
+                terminal = "timed_out" if running and can_wait else "failed"
+                finish(worker, terminal, stop=running, elapsed=elapsed, fatal_error=fatal_error)
+                del active[worker]
+                if pending or active:
+                    save()
             if active:
                 time.sleep(0.1)
     finally:
-        for index, (process, log, indices) in active.items():
-            _stop(process)
-            elapsed = time.monotonic() - started - report["jobs"][index]["started_seconds"]
-            finish(indices, process, log, elapsed, "cancelled")
-            log.close()
+        for worker in active:
+            finish(worker, "cancelled", stop=True)
         for row in report["jobs"]:
             if row["status"] == "queued":
                 row["status"] = "cancelled"
@@ -345,54 +421,3 @@ def collect_parallel(jobs, output_dir: Path, *, workers: int = 2, timeout: float
         if progress is not None:
             progress(report["jobs"])
     return report
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=BACKENDS, default="gsmini", help=argparse.SUPPRESS)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--suite", choices=SUITES)
-    source.add_argument("--jobs", type=Path, help="JSON list of {suite, task_id, seed} jobs")
-    parser.add_argument("--task-ids", type=int, nargs="+")
-    parser.add_argument("--seeds", type=int, nargs="+", help="Episode seeds (default: 0)")
-    parser.add_argument("--workers", type=int, default=None,
-                        help="Concurrent workers (default: 2)")
-    parser.add_argument("--episodes-per-worker", type=int,
-                        help="Episodes per persistent worker (default: group supported same-task jobs).")
-    parser.add_argument("--camera-resolution", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"))
-    parser.add_argument("--vision-crf", type=int, default=0,
-                        help="Visual RGB compression: 0=lossless (default), 12=compact; tactile stays lossless.")
-    parser.add_argument("--timeout", type=float, default=None,
-                        help="Wall-clock timeout per episode, in seconds "
-                             "(default: 10800 for GSmini Extra scene, 3600 for GSmini Extra, 600 otherwise)")
-    parser.add_argument("--output-dir", type=Path, required=True, help="New, exclusive run directory")
-    args = parser.parse_args()
-    if args.jobs is not None and (args.task_ids is not None or args.seeds is not None):
-        parser.error("--task-ids and --seeds require --suite")
-    try:
-        jobs = (json.loads(args.jobs.read_text()) if args.jobs else
-                [dict(suite=args.suite, task_id=task, seed=seed)
-                 for task in (args.task_ids if args.task_ids is not None else supported_task_ids(args.suite, args.backend))
-                 for seed in (args.seeds if args.seeds is not None else [0])])
-        def interrupt(signum, frame):
-            raise KeyboardInterrupt
-        previous = signal.signal(signal.SIGTERM, interrupt)
-        try:
-            workers = args.workers if args.workers is not None else 2
-            timeout = args.timeout if args.timeout is not None else default_timeout(jobs, args.backend)
-            report = collect_parallel(jobs, args.output_dir, workers=workers, timeout=timeout,
-                                      camera_resolution=args.camera_resolution,
-                                      vision_crf=args.vision_crf,
-                                      episodes_per_worker=args.episodes_per_worker, backend=args.backend)
-        finally:
-            signal.signal(signal.SIGTERM, previous)
-    except KeyboardInterrupt:
-        print("[CANCELLED] Workers stopped; inspect summary.json and collection.log", file=sys.stderr)
-        raise SystemExit(130)
-    except (OSError, ValueError, TypeError) as error:
-        parser.error(str(error))
-    raise SystemExit(0 if all(row["status"] == "success" for row in report["jobs"]) else 1)
-
-
-if __name__ == "__main__":
-    main()

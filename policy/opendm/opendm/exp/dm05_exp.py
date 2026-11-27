@@ -11,17 +11,21 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
 from io import BytesIO
+from tempfile import TemporaryDirectory
 from typing import Literal
 
 import numpy as np
 import torch
 import tyro
+from accelerate.state import PartialState
 from flask import Flask, jsonify, request
 from loguru import logger
 from PIL import Image, UnidentifiedImageError
+from torch import distributed as dist
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 from transformers import AutoProcessor
+from transformers.trainer_utils import get_last_checkpoint
 from werkzeug.exceptions import BadRequest
 
 import opendm.data.normalize as normalize
@@ -337,6 +341,7 @@ class DM05TrainerConfig(Config):
 class DM05DataConfig(Config):
     dataset_name: str = field(default="demo")
     jsonl_dir: str | None = field(default=None)
+    jsonl_cache_bytes: int = field(default=0)
     image_dir: str | None = field(default=None)
     n_bins: int = field(default=256)
     action_mode: ActionMode = field(default=ActionMode.RELATIVE)
@@ -433,12 +438,7 @@ class DM05DataConfig(Config):
             ]
         )
         pipeline = Pipeline(pipeline_steps)
-        dataset = JsonlDataset(
-            jsonl_dir=dataset_info["jsonl_dir"],
-            transforms=pipeline,
-            dataset_name=self.dataset_name,
-            dataset_meta=self._dataset_meta(dataset_info),
-        )
+        dataset = self._jsonl_dataset(dataset_info, pipeline)
 
         collator = TrainingCollator(
             pad_token_id=processor.tokenizer.pad_token_id,
@@ -449,12 +449,17 @@ class DM05DataConfig(Config):
 
     def build_norm_stats_dataset(self, action_horizon: int) -> Dataset:
         """Build the experiment data stream used to compute normalization stats."""
-        dataset_info = self._dataset_info()
+        return self._jsonl_dataset(
+            self._dataset_info(), Pipeline([self._action_transform(action_horizon)])
+        )
+
+    def _jsonl_dataset(self, dataset_info, transforms):
         return JsonlDataset(
             jsonl_dir=dataset_info["jsonl_dir"],
-            transforms=Pipeline([self._action_transform(action_horizon)]),
+            transforms=transforms,
             dataset_name=self.dataset_name,
             dataset_meta=self._dataset_meta(dataset_info),
+            cache_bytes=self.jsonl_cache_bytes,
         )
 
     def compute_norm_stats(
@@ -556,7 +561,10 @@ class DM05DataConfig(Config):
 
         output_path = self.norm_stats_path(action_horizon)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(output)
+        with TemporaryDirectory(dir=output_path.parent, prefix=".norm-stats-") as directory:
+            staged = pathlib.Path(directory) / output_path.name
+            staged.write_text(output)
+            staged.replace(output_path)
         logger.info(f"Saved norm stats for {self.dataset_name} to {output_path}")
 
 
@@ -1513,20 +1521,33 @@ class DM05Exp(Config):
         logger.remove()
         logger.add(sys.stdout, level=self.logger_level)
 
-    def _ensure_norm_stats(self) -> None:
-        norm_stats_path = self.data_config.norm_stats_path(self.model_config.chunk_size)
-        if norm_stats_path.exists():
-            logger.info(f"Using norm stats from {norm_stats_path}")
-            return
+    def _ensure_norm_stats(self, num_workers: int) -> None:
+        horizon = self.model_config.chunk_size
+        path = self.data_config.norm_stats_path(horizon)
+        initialized = dist.is_initialized()
+        distributed = initialized or int(os.environ.get("WORLD_SIZE", "1")) > 1
+        if distributed and not initialized:
+            PartialState(cpu=not torch.cuda.is_available())
 
-        if self.local_rank == 0:
-            self.data_config.compute_norm_stats(
-                action_horizon=self.model_config.chunk_size
-            )
-        else:
-            while not norm_stats_path.exists():
-                time.sleep(5)
-        assert norm_stats_path.exists()
+        error = None
+        if not distributed or dist.get_rank() == 0:
+            try:
+                if path.is_file():
+                    logger.info(f"Using norm stats from {path}")
+                else:
+                    self.data_config.compute_norm_stats(horizon, num_workers=num_workers)
+            except Exception as exc:
+                error = exc
+
+        status = [None if error is None else f"{type(error).__name__}: {error}"]
+        if distributed:
+            dist.broadcast_object_list(status, src=0)
+        if error is not None:
+            raise error
+        if status[0] is not None:
+            raise RuntimeError(f"Normalization failed on rank 0: {status[0]}")
+        if not path.is_file():
+            raise FileNotFoundError(f"Normalization statistics are missing: {path}")
 
     def _inference_preprocessing_settings(self) -> tuple[pathlib.Path, dict]:
         """Resolve the normalization file and playground request defaults."""
@@ -1579,7 +1600,7 @@ class DM05Exp(Config):
             if isinstance(step, ChatTokenization):
                 step.reject_prompt_truncation = True
 
-    def _initialize_train(self):
+    def _initialize_train(self, *, normalization_workers):
         self.local_rank = int(os.environ.get("LOCAL_RANK", 0))
 
         logger.info(f"Local rank: {self.local_rank}")
@@ -1587,7 +1608,7 @@ class DM05Exp(Config):
             logger.remove()
             logger.add(lambda msg: None)
 
-        self._ensure_norm_stats()
+        self._ensure_norm_stats(normalization_workers)
 
         model = self.model_config.build_model(use_lora=self.use_lora)
         self.model = model
@@ -1619,13 +1640,14 @@ class DM05Exp(Config):
         trainer = DMTrainer(**trainer_kwargs)
         self.trainer = trainer
 
-    def train(self):
-        self._initialize_train()
+    def train(self, *, callbacks=(), normalization_workers=32):
+        self._initialize_train(normalization_workers=normalization_workers)
+        for callback in callbacks:
+            self.trainer.add_callback(callback)
 
-        if list(pathlib.Path(self.trainer_config.output_dir).glob("checkpoint-*")):
-            self.trainer.train(resume_from_checkpoint=True)
-        else:
-            self.trainer.train()
+        output = pathlib.Path(self.trainer_config.output_dir)
+        checkpoint = get_last_checkpoint(str(output)) if output.is_dir() else None
+        self.trainer.train(resume_from_checkpoint=checkpoint)
 
         self.trainer.save_state()
         dm05_model = unwrap_dm05_model(self.model)

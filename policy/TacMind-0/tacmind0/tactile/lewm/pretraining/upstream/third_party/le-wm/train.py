@@ -174,12 +174,9 @@ def run(cfg):
     dataset.transform = transform
 
     rnd_gen = torch.Generator().manual_seed(cfg.seed)
-    train_set, val_set = spt.data.random_split(
-        dataset, lengths=[cfg.train_split, 1 - cfg.train_split], generator=rnd_gen
+    train = torch.utils.data.DataLoader(
+        dataset, **cfg.loader, shuffle=True, drop_last=True, generator=rnd_gen
     )
-
-    train = torch.utils.data.DataLoader(train_set, **cfg.loader,shuffle=True, drop_last=True, generator=rnd_gen)
-    val = torch.utils.data.DataLoader(val_set, **cfg.loader, shuffle=False, drop_last=False)
     
     ##############################
     ##       model / optim      ##
@@ -196,7 +193,7 @@ def run(cfg):
         },
     }
 
-    data_module = spt.data.DataModule(train=train, val=val)
+    data_module = spt.data.DataModule(train=train)
     world_model = spt.Module(
         model = world_model,
         sigreg = SIGReg(**cfg.loss.sigreg.kwargs),
@@ -233,7 +230,6 @@ def run(cfg):
     trainer = pl.Trainer(
         **cfg.trainer,
         callbacks=[object_dump_callback],
-        num_sanity_val_steps=1,
         logger=logger,
         enable_checkpointing=True,
     )

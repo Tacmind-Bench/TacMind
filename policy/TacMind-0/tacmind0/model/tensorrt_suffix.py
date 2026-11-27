@@ -113,6 +113,26 @@ class TensorRTSuffix:
         self.build_seconds = perf_counter() - started
         logger.info("Built TensorRT action expert in %.2f s", self.build_seconds)
 
+    def park(self):
+        """Release GPU engines while retaining their serialized, exact weights."""
+        from torch_tensorrt.dynamo.runtime import TorchTensorRTModule
+
+        torch.cuda.synchronize(self.zeros.device)
+        modules = [m for m in self.module.modules() if isinstance(m, TorchTensorRTModule)]
+        if not modules or any(not m.serialized_engine for m in modules):
+            raise RuntimeError("TensorRT engine cannot be retained for reuse")
+        for module in modules:
+            module.engine = None
+
+    def activate(self):
+        """Deserialize retained engines without export, compilation or refitting."""
+        from torch_tensorrt.dynamo.runtime import TorchTensorRTModule
+
+        with torch.cuda.device(self.zeros.device):
+            for module in self.module.modules():
+                if isinstance(module, TorchTensorRTModule):
+                    module.setup_engine()
+
     def __call__(
         self,
         *,

@@ -30,34 +30,6 @@ from tacbenchhub.models.lewm.dinov3 import (
 
 DEFAULT_EMBED_DIM = 192
 VISION_CENTER_MOMENTUM = 0.1
-# WM-28 checkpoints predate these buffers. Safe to leave at init when drop=0.
-LEGACY_OPTIONAL_STATE_KEYS = frozenset(
-    {
-        "vision_mean",
-        "missing_tokens.vision_null",
-        "missing_tokens.action_null",
-    }
-)
-
-
-def load_compatible_state_dict(module: nn.Module, state_dict: dict[str, Any]) -> list[str]:
-    """Load a DualEncoderJEPA checkpoint; allow buffers added after WM-28."""
-    incompatible = module.load_state_dict(state_dict, strict=False)
-    extra_missing = [
-        key
-        for key in incompatible.missing_keys
-        if key not in LEGACY_OPTIONAL_STATE_KEYS
-    ]
-    if extra_missing:
-        raise RuntimeError(
-            "checkpoint is missing unexpected keys: " + ", ".join(extra_missing)
-        )
-    if incompatible.unexpected_keys:
-        raise RuntimeError(
-            "checkpoint has unexpected keys: "
-            + ", ".join(incompatible.unexpected_keys)
-        )
-    return list(incompatible.missing_keys)
 
 
 def _as_batched_image(image: Any) -> tuple[torch.Tensor, bool]:
@@ -922,9 +894,7 @@ class DualEncoderJEPA(nn.Module):
     residual). ``vision_views`` selects
     agentview, wrist, or both. Two-view fusion is ``vision_fuse=mean``
     (default) or ``concat`` (cat projected CLS, then Linear back to 192-d).
-    The 4x4 mosaic stays full. ``mosaic_rest_sub`` is ``off`` (default),
-    ``subtract``, ``divide``, ``log``, ``smooth_div``, or ``highpass``.
-    Applied in the trainer dataset wrapper, not here. ``force_context`` is
+    ``force_context`` is
     ``off`` (default), ``residual`` (WM-15: Linear 6-d wrench added in
     ``predict``, like the camera residual), or ``action`` (WM-16: concat
     wrench onto the action encoder input). Force never enters the tactile
@@ -970,7 +940,6 @@ class DualEncoderJEPA(nn.Module):
     On the mix combo: vision ``skip`` is the missing-camera method
     (nick vs WM-28, not a new base); vision ``null`` lost. Do not
     drop action on the complete mix. YAML ``drop_*=0``.
-    See ``docs/lewm_wm_experiments.md``.
     """
 
     def __init__(
@@ -1015,7 +984,6 @@ class DualEncoderJEPA(nn.Module):
         vision_views: str | list[str] | tuple[str, ...] = "agentview",
         mosaic_layout: str = "full",
         vision_fuse: str = "mean",
-        mosaic_rest_sub: bool | str = False,
         force_context: bool | str = False,
         current_recon: bool | str = False,
         current_recon_weight: float = 0.1,
@@ -1070,7 +1038,6 @@ class DualEncoderJEPA(nn.Module):
             parse_mosaic_readout,
             wrap_vit_mosaic_readout,
         )
-        from tacbenchhub.models.lewm.mosaic_rest import parse_mosaic_rest_sub
         from tacbenchhub.models.lewm.tactile_sequence import (
             parse_tactile_layout,
             parse_tactile_rope,
@@ -1227,7 +1194,6 @@ class DualEncoderJEPA(nn.Module):
         self.vision_views = parse_vision_views(vision_views)
         self.mosaic_layout = parse_mosaic_layout(mosaic_layout)
         self.vision_fuse = parse_vision_fuse(vision_fuse)
-        self.mosaic_rest_sub = parse_mosaic_rest_sub(mosaic_rest_sub)
         self.force_context = parse_force_context(force_context)
         self.force_repr = parse_force_repr(force_repr)
         self.vision_force_gate = parse_vision_force_gate(vision_force_gate)

@@ -34,10 +34,9 @@ def _marker_patches():
 
 
 def _draw_markers(image, vectors, motion):
-    """Overlay dots and, when requested, displacement arrows in place."""
+    """Render the two overlay tiles in place for video export."""
     _draw_dots(image, motion)
-    if vectors is not None:
-        _draw_deformation(vectors, motion)
+    _draw_deformation(vectors, motion)
 
 
 def _draw_dots(image, motion):
@@ -93,7 +92,9 @@ def _draw_deformation(vectors, motion):
 
 def marker_image(rgb, motion):
     """Overlay the current subpixel dots on an RGB uint8 sensor frame."""
-    return _render_images(rgb, motion, deformation=False)[0]
+    image = np.asarray(rgb).copy()
+    _draw_dots(image, np.asarray(motion))
+    return image
 
 
 def deformation_image(rgb, motion):
@@ -101,17 +102,3 @@ def deformation_image(rgb, motion):
     vectors = np.asarray(rgb).copy()
     _draw_deformation(vectors, np.asarray(motion))
     return vectors
-
-
-def marker_images(rgb, motion):
-    """Return separate dot-only Marker and arrow-only Deformation RGB views."""
-    return _render_images(rgb, motion, deformation=True)
-
-
-def _render_images(rgb, motion, *, deformation):
-    image = np.asarray(rgb)
-    motion = np.asarray(motion)
-    result = image.copy()
-    vectors = image.copy() if deformation else None
-    _draw_markers(result, vectors, motion)
-    return result, vectors

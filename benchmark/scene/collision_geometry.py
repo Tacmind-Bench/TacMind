@@ -1,5 +1,12 @@
 """Read composed geometry for collision planning and contact calculations."""
 
+from itertools import product
+
+
+def bounds_corners(bounds):
+    """Return the box corners in x, y, z product order."""
+    return list(product(*zip(*bounds)))
+
 
 def mesh_geometry(prim):
     """Triangulate polygons and weld duplicate exported vertices, without decimation."""
@@ -9,11 +16,12 @@ def mesh_geometry(prim):
 
     mesh = UsdGeom.Mesh(prim)
     indices = np.asarray(mesh.GetFaceVertexIndicesAttr().Get())
-    faces, start = [], 0
-    for count in mesh.GetFaceVertexCountsAttr().Get():
-        polygon = indices[start:start + count]
-        faces.extend((polygon[0], polygon[i], polygon[i + 1]) for i in range(1, count - 1))
-        start += count
+    counts = np.asarray(mesh.GetFaceVertexCountsAttr().Get())
+    if counts.size and indices.size == 3 * counts.size and np.all(counts == 3):
+        faces = indices.reshape(-1, 3)
+    else:
+        polygons = [face for face in np.split(indices, np.cumsum(counts))[:-1] if len(face) >= 3]
+        faces = trimesh.util.triangle_fans_to_faces(polygons) if polygons else []
     result = trimesh.Trimesh(np.asarray(mesh.GetPointsAttr().Get()), faces, process=False)
     result.merge_vertices()
     return result
@@ -70,20 +78,27 @@ def triangulate_planning_mesh(prim):
     mesh.GetFaceVertexIndicesAttr().Set(output_indices)
 
 
-def _ray_distances(mesh, origin, direction):
-    """Intersect visual triangles without requiring a separate ray-tracing backend."""
-    import numpy as np
+def scale_collision_offsets(stage, paths, factor):
+    """Scale the authored contact and rest distances of each resized collider."""
+    from pxr import Usd, UsdPhysics
 
-    triangles = mesh.triangles
-    edge1, edge2 = triangles[:, 1]-triangles[:, 0], triangles[:, 2]-triangles[:, 0]
-    p = np.cross(direction, edge2)
-    determinant = np.einsum("ij,ij->i", edge1, p)
-    valid = abs(determinant)>1e-12
-    inverse = np.divide(1., determinant, out=np.zeros_like(determinant), where=valid)
-    offset = np.asarray(origin)-triangles[:, 0]
-    u = np.einsum("ij,ij->i", offset, p)*inverse
-    q = np.cross(offset, edge1)
-    v = q@direction*inverse
-    distance = np.einsum("ij,ij->i", edge2, q)*inverse
-    hit = valid & (u>=0) & (v>=0) & (u+v<=1) & (distance>0)
-    return sorted(set(np.round(distance[hit], 7).tolist()))
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        for path in paths:
+            for prim in Usd.PrimRange(stage.GetPrimAtPath(path), Usd.TraverseInstanceProxies()):
+                collider = UsdPhysics.CollisionAPI(prim)
+                if not collider or not collider.GetCollisionEnabledAttr().Get():
+                    continue
+                for name in ("physxCollision:contactOffset", "physxCollision:restOffset"):
+                    attr = prim.GetAttribute(name)
+                    if attr and attr.HasAuthoredValue():
+                        attr.Set(attr.Get() * factor)
+
+
+
+def spawn_scaled_usd(prim_path, cfg, *args, collision_scale, **kwargs):
+    """Apply scaled collision distances before the spawned body enters physics."""
+    from isaaclab.sim import spawn_from_usd
+
+    prim = spawn_from_usd(prim_path, cfg, *args, **kwargs)
+    scale_collision_offsets(prim.GetStage(), [prim.GetPath()], collision_scale)
+    return prim

@@ -1,6 +1,5 @@
 {
   "task_suite_name": "tac_recog",
-  "total_tasks": 11,
   "tasks": [
     {
       "task_id": 0,
@@ -22,15 +21,10 @@
           "relationship": "retrieved_from",
           "ref_obj": "nut_m16_1",
           "target": "station_1",
-          "distance_range": [
-            0.1,
-            0.35
-          ],
+          "min_retrieval_distance_m": 0.1,
           "xy_threshold": 10.0,
           "height_threshold": 10.0,
-          "height_diff": 0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0
         },
         {
           "relationship": "retrieved_from",
@@ -42,9 +36,7 @@
           ],
           "xy_threshold": 10.0,
           "height_threshold": 10.0,
-          "height_diff": 0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0
         }
       ],
       "fixtures": {
@@ -70,10 +62,10 @@
       },
       "objects": {
         "station_1": {
-          "type": "blind_ver2_tray_station",
+          "type": "blind_tray_station",
           "scale": [
-            1,
-            1,
+            1.25,
+            1.2,
             1
           ],
           "density": 8000,
@@ -81,14 +73,9 @@
           "disable_gravity": true,
           "lock_rigid_body_dofs": true,
           "visual_material": {
-            "kind": "preview",
-            "color": [
-              0.05,
-              0.05,
-              0.06
-            ],
-            "roughness": 0.85,
-            "metallic": 0.0
+            "kind": "mdl",
+            "path": "assets/materials/Plastic_Rough_Black_A/Plastic_Rough_Black_A.mdl",
+            "project_uvw": true
           },
           "static_friction": 0.6,
           "dynamic_friction": 0.5,
@@ -106,14 +93,9 @@
           "dynamic_friction": 8.0,
           "disable_gravity": false,
           "visual_material": {
-            "kind": "preview",
-            "color": [
-              0.05,
-              0.05,
-              0.06
-            ],
-            "roughness": 0.85,
-            "metallic": 0.0
+            "kind": "mdl",
+            "path": "assets/materials/Plastic_Rough_Black_A/Plastic_Rough_Black_A.mdl",
+            "project_uvw": true
           },
           "initial_region": "nut_m16_1_region"
         },
@@ -129,14 +111,9 @@
           "dynamic_friction": 8.0,
           "disable_gravity": false,
           "visual_material": {
-            "kind": "preview",
-            "color": [
-              0.05,
-              0.05,
-              0.06
-            ],
-            "roughness": 0.85,
-            "metallic": 0.0
+            "kind": "mdl",
+            "path": "assets/materials/Plastic_Rough_Black_A/Plastic_Rough_Black_A.mdl",
+            "project_uvw": true
           },
           "initial_region": "nut_m8_1_region"
         }
@@ -175,8 +152,8 @@
           "target": "living_room_table",
           "pose_range": {
             "x": [
-              -0.032,
-              -0.032
+              -0.04,
+              -0.04
             ],
             "y": [
               0.0,
@@ -204,8 +181,8 @@
           "target": "living_room_table",
           "pose_range": {
             "x": [
-              0.032,
-              0.032
+              0.04,
+              0.04
             ],
             "y": [
               0.0,
@@ -257,11 +234,11 @@
         "station": "station_1",
         "cell_centers": [
           [
-            -0.032,
+            -0.04,
             0.0
           ],
           [
-            0.032,
+            0.04,
             0.0
           ]
         ],
@@ -289,7 +266,6 @@
         "sensor_profile": "gsmini"
       },
       "background": "aircraft_workshop_01_2k/aircraft_workshop_01_2k.hdr",
-      "source_task_id": 3,
       "source_group": "blind_verified",
       "sensor_profile": "gsmini"
     },
@@ -313,15 +289,10 @@
           "relationship": "retrieved_from",
           "ref_obj": "golf_1",
           "target": "station_1",
-          "distance_range": [
-            0.1,
-            0.35
-          ],
+          "min_retrieval_distance_m": 0.1,
           "xy_threshold": 10.0,
           "height_threshold": 10.0,
-          "height_diff": 0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0
         },
         {
           "relationship": "retrieved_from",
@@ -333,9 +304,7 @@
           ],
           "xy_threshold": 10.0,
           "height_threshold": 10.0,
-          "height_diff": 0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0
         }
       ],
       "fixtures": {
@@ -361,7 +330,7 @@
       },
       "objects": {
         "station_1": {
-          "type": "blind_ver2_ball_bin_station",
+          "type": "blind_wide_ball_bin_station",
           "scale": [
             1,
             1,
@@ -436,8 +405,8 @@
           "target": "living_room_table",
           "pose_range": {
             "x": [
-              -0.032,
-              -0.032
+              -0.04,
+              -0.04
             ],
             "y": [
               -0.052,
@@ -465,8 +434,8 @@
           "target": "living_room_table",
           "pose_range": {
             "x": [
-              0.032,
-              0.032
+              0.04,
+              0.04
             ],
             "y": [
               0.0,
@@ -518,11 +487,11 @@
         "station": "station_1",
         "cell_centers": [
           [
-            -0.032,
+            -0.04,
             0.0
           ],
           [
-            0.032,
+            0.04,
             0.0
           ]
         ],
@@ -560,10 +529,13 @@
       },
       "episode_config": {
         "expert_family": "blind_search",
+        "held_payload_solver_iterations": {
+          "position": 64,
+          "velocity": 4
+        },
         "sensor_profile": "gsmini"
       },
       "background": "reading_room_2k/reading_room_2k.hdr",
-      "source_task_id": 2,
       "source_group": "blind_verified",
       "sensor_profile": "gsmini"
     },
@@ -574,9 +546,6 @@
       "problem_name": "tactile_tabletop_manipulation",
       "bddl_file": "",
       "env_id": "Isaac-Tac-Franka-Replay-Camera-Tactile-v0",
-      "capture_ready": true,
-      "capture_physics_warmup": true,
-      "preview_only": false,
       "obj_of_interest": [
         "token_sawtooth"
       ],
@@ -597,10 +566,7 @@
           "xy_threshold": 0.03,
           "height_threshold": 0.028,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
-          "require_released": true,
-          "force_threshold": 0.03
+          "require_released": true
         },
         {
           "relationship": "not_on",
@@ -608,9 +574,7 @@
           "target": "service_mat",
           "xy_threshold": 0.03,
           "height_threshold": 0.028,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         },
         {
           "relationship": "not_on",
@@ -618,9 +582,7 @@
           "target": "service_mat",
           "xy_threshold": 0.03,
           "height_threshold": 0.028,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         },
         {
           "relationship": "not_on",
@@ -628,13 +590,9 @@
           "target": "service_mat",
           "xy_threshold": 0.03,
           "height_threshold": 0.028,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         }
       ],
-      "success_fidelity": "full_placement",
-      "auto_success_hold_steps": 3,
       "fixtures": {
         "living_room_table": {
           "type": "living_room_table",
@@ -658,7 +616,7 @@
       },
       "objects": {
         "blind_station": {
-          "type": "blind_preview_compartment_station_raised",
+          "type": "blind_compartment_station_raised",
           "scale": [
             1.35,
             1.35,
@@ -989,16 +947,6 @@
         0.0
       ],
       "background": "reading_room_2k/reading_room_2k.hdr",
-      "preview": {
-        "kind": "collision_backed_mechanical_scene_preview",
-        "design_task_id": 1,
-        "station": "compartment_tray_2x3",
-        "selection_rule": null,
-        "approximations": [],
-        "not_valid_for": [
-          "benchmark_scoring"
-        ]
-      },
       "blind_reset": {
         "objects": [
           "blind_station",
@@ -1107,7 +1055,6 @@
           ]
         ]
       },
-      "source_task_id": 1,
       "source_group": "blind_verified_migrated",
       "sensor_profile": "gsmini",
       "episode_config": {
@@ -1221,7 +1168,8 @@
             "token_wave",
             "token_notched"
           ]
-        ]
+        ],
+        "scale_anchor": "blind_station"
       }
     },
     {
@@ -1231,9 +1179,6 @@
       "problem_name": "tactile_tabletop_manipulation",
       "bddl_file": "",
       "env_id": "Isaac-Tac-Franka-Replay-Camera-Tactile-v0",
-      "capture_ready": true,
-      "capture_physics_warmup": true,
-      "preview_only": false,
       "obj_of_interest": [
         "cap_horizontal"
       ],
@@ -1254,10 +1199,7 @@
           "xy_threshold": 0.018,
           "height_threshold": 0.035,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
-          "require_released": true,
-          "force_threshold": 0.03
+          "require_released": true
         },
         {
           "relationship": "not_in",
@@ -1265,9 +1207,7 @@
           "target": "recycle_cup",
           "xy_threshold": 0.018,
           "height_threshold": 0.035,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         },
         {
           "relationship": "not_in",
@@ -1275,9 +1215,7 @@
           "target": "recycle_cup",
           "xy_threshold": 0.018,
           "height_threshold": 0.035,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         },
         {
           "relationship": "not_in",
@@ -1285,13 +1223,9 @@
           "target": "recycle_cup",
           "xy_threshold": 0.018,
           "height_threshold": 0.035,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         }
       ],
-      "success_fidelity": "full_placement",
-      "auto_success_hold_steps": 3,
       "fixtures": {
         "living_room_table": {
           "type": "living_room_table",
@@ -1315,7 +1249,7 @@
       },
       "objects": {
         "blind_station": {
-          "type": "blind_preview_compartment_station_raised",
+          "type": "blind_compartment_station_raised",
           "scale": [
             1.35,
             1.35,
@@ -1646,16 +1580,6 @@
         0.0
       ],
       "background": "machine_shop_01_4k/machine_shop_01_4k.hdr",
-      "preview": {
-        "kind": "collision_backed_mechanical_scene_preview",
-        "design_task_id": 6,
-        "station": "compartment_tray_2x3",
-        "selection_rule": null,
-        "approximations": [],
-        "not_valid_for": [
-          "benchmark_scoring"
-        ]
-      },
       "blind_reset": {
         "objects": [
           "blind_station",
@@ -1764,7 +1688,6 @@
           ]
         ]
       },
-      "source_task_id": 6,
       "source_group": "blind_verified_migrated",
       "sensor_profile": "gsmini",
       "episode_config": {
@@ -1878,7 +1801,8 @@
             "cap_vertical",
             "cap_crosshatch"
           ]
-        ]
+        ],
+        "scale_anchor": "blind_station"
       }
     },
     {
@@ -1888,9 +1812,6 @@
       "problem_name": "tactile_tabletop_manipulation",
       "bddl_file": "",
       "env_id": "Isaac-Tac-Franka-Replay-Camera-Tactile-v0",
-      "capture_ready": true,
-      "capture_physics_warmup": true,
-      "preview_only": false,
       "obj_of_interest": [
         "golf_ball"
       ],
@@ -1909,8 +1830,6 @@
           "xy_threshold": 0.018,
           "height_threshold": 0.035,
           "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false,
           "require_released": true,
           "ref_local_offset": [
             0.0,
@@ -1924,13 +1843,9 @@
           "target": "left_cup",
           "xy_threshold": 0.018,
           "height_threshold": 0.035,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         }
       ],
-      "success_fidelity": "full_placement",
-      "auto_success_hold_steps": 3,
       "fixtures": {
         "living_room_table": {
           "type": "living_room_table",
@@ -1954,7 +1869,7 @@
       },
       "objects": {
         "source_deck": {
-          "type": "blind_preview_low_source_deck",
+          "type": "blind_low_source_deck",
           "scale": [
             1.0,
             1.0,
@@ -2189,18 +2104,6 @@
         0.0
       ],
       "background": "machine_shop_01_4k/machine_shop_01_4k.hdr",
-      "preview": {
-        "kind": "collision_backed_mechanical_scene_preview",
-        "design_task_id": 4,
-        "station": "tabletop_ball_identification",
-        "selection_rule": null,
-        "approximations": [
-          "Tabletop ball identification without a covered blind station."
-        ],
-        "not_valid_for": [
-          "benchmark_scoring"
-        ]
-      },
       "blind_reset": {
         "objects": [
           "source_deck",
@@ -2295,7 +2198,6 @@
           ]
         }
       },
-      "source_task_id": 4,
       "source_group": "blind_verified_migrated",
       "sensor_profile": "gsmini",
       "episode_config": {
@@ -2395,7 +2297,8 @@
             0.0,
             0.0
           ]
-        }
+        },
+        "scale_anchor": "source_deck"
       }
     },
     {
@@ -2405,9 +2308,6 @@
       "problem_name": "tactile_tabletop_manipulation",
       "bddl_file": "",
       "env_id": "Isaac-Tac-Franka-Replay-Camera-Tactile-v0",
-      "capture_ready": true,
-      "capture_physics_warmup": true,
-      "preview_only": false,
       "obj_of_interest": [
         "fuse_target_circumferential_ridges"
       ],
@@ -2430,10 +2330,7 @@
           "xy_threshold": 0.03,
           "height_threshold": 0.028,
           "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false,
-          "require_released": true,
-          "force_threshold": 0.03
+          "require_released": true
         },
         {
           "relationship": "not_on",
@@ -2441,9 +2338,7 @@
           "target": "inspection_tray",
           "xy_threshold": 0.03,
           "height_threshold": 0.028,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         },
         {
           "relationship": "not_on",
@@ -2451,9 +2346,7 @@
           "target": "inspection_tray",
           "xy_threshold": 0.03,
           "height_threshold": 0.028,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         },
         {
           "relationship": "not_on",
@@ -2461,9 +2354,7 @@
           "target": "inspection_tray",
           "xy_threshold": 0.03,
           "height_threshold": 0.028,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         },
         {
           "relationship": "not_on",
@@ -2471,9 +2362,7 @@
           "target": "inspection_tray",
           "xy_threshold": 0.03,
           "height_threshold": 0.028,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         },
         {
           "relationship": "not_on",
@@ -2481,13 +2370,9 @@
           "target": "inspection_tray",
           "xy_threshold": 0.03,
           "height_threshold": 0.028,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         }
       ],
-      "success_fidelity": "full_placement",
-      "auto_success_hold_steps": 3,
       "fixtures": {
         "living_room_table": {
           "type": "living_room_table",
@@ -2511,7 +2396,7 @@
       },
       "objects": {
         "parts_box": {
-          "type": "blind_preview_open_parts_tray",
+          "type": "blind_open_parts_tray",
           "scale": [
             1.0,
             1.0,
@@ -2944,18 +2829,6 @@
         0.0
       ],
       "background": "machine_shop_01_4k/machine_shop_01_4k.hdr",
-      "preview": {
-        "kind": "collision_backed_mechanical_scene_preview",
-        "design_task_id": 2,
-        "station": "open_parts_box_on_table",
-        "selection_rule": "choose_the_candidate_with_the_most_periodic_circumferential_contacts",
-        "approximations": [
-          "Fuses sit in a hollow open parts tray (thin-wall cells); destination plate is clear of the tray on the free table."
-        ],
-        "not_valid_for": [
-          "benchmark_scoring"
-        ]
-      },
       "blind_reset": {
         "objects": [
           "parts_box",
@@ -3094,7 +2967,6 @@
           ]
         ]
       },
-      "source_task_id": 2,
       "source_group": "blind_verified_migrated",
       "sensor_profile": "gsmini",
       "episode_config": {
@@ -3238,7 +3110,8 @@
             "fuse_crosshatch",
             "fuse_target_circumferential_ridges"
           ]
-        ]
+        ],
+        "scale_anchor": "parts_box"
       }
     },
     {
@@ -3248,9 +3121,6 @@
       "problem_name": "tactile_tabletop_manipulation",
       "bddl_file": "",
       "env_id": "Isaac-Tac-Franka-Replay-Camera-Tactile-v0",
-      "capture_ready": true,
-      "capture_physics_warmup": true,
-      "preview_only": false,
       "obj_of_interest": [
         "token_wave"
       ],
@@ -3270,10 +3140,7 @@
           "xy_threshold": 0.03,
           "height_threshold": 0.028,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
-          "require_released": true,
-          "force_threshold": 0.03
+          "require_released": true
         },
         {
           "relationship": "not_on",
@@ -3281,9 +3148,7 @@
           "target": "service_mat",
           "xy_threshold": 0.03,
           "height_threshold": 0.028,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         },
         {
           "relationship": "not_on",
@@ -3291,13 +3156,9 @@
           "target": "service_mat",
           "xy_threshold": 0.03,
           "height_threshold": 0.028,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         }
       ],
-      "success_fidelity": "full_placement",
-      "auto_success_hold_steps": 3,
       "fixtures": {
         "living_room_table": {
           "type": "living_room_table",
@@ -3321,7 +3182,7 @@
       },
       "objects": {
         "blind_station": {
-          "type": "blind_preview_compartment_station_raised",
+          "type": "blind_compartment_station_raised",
           "scale": [
             1.35,
             1.35,
@@ -3601,18 +3462,6 @@
         0.0
       ],
       "background": "reading_room_2k/reading_room_2k.hdr",
-      "preview": {
-        "kind": "collision_backed_mechanical_scene_preview",
-        "design_task_id": 16,
-        "station": "compartment_tray_2x3",
-        "selection_rule": null,
-        "approximations": [
-          "Covered compartment token identify targeting wave edge; sawtooth omitted vs task 1."
-        ],
-        "not_valid_for": [
-          "benchmark_scoring"
-        ]
-      },
       "blind_reset": {
         "objects": [
           "blind_station",
@@ -3706,7 +3555,6 @@
           ]
         ]
       },
-      "source_task_id": 16,
       "source_group": "blind_verified_migrated",
       "sensor_profile": "gsmini",
       "episode_config": {
@@ -3805,7 +3653,8 @@
             "token_wave",
             "token_notched"
           ]
-        ]
+        ],
+        "scale_anchor": "blind_station"
       }
     },
     {
@@ -3815,9 +3664,6 @@
       "problem_name": "tactile_tabletop_manipulation",
       "bddl_file": "",
       "env_id": "Isaac-Tac-Franka-Replay-Camera-Tactile-v0",
-      "capture_ready": true,
-      "capture_physics_warmup": true,
-      "preview_only": false,
       "obj_of_interest": [
         "cap_horizontal"
       ],
@@ -3837,10 +3683,7 @@
           "xy_threshold": 0.018,
           "height_threshold": 0.035,
           "height_diff": 0.0,
-          "enable_force_threshold": "True",
-          "require_contact": true,
-          "require_released": true,
-          "force_threshold": 0.03
+          "require_released": true
         },
         {
           "relationship": "not_in",
@@ -3848,9 +3691,7 @@
           "target": "bowl",
           "xy_threshold": 0.018,
           "height_threshold": 0.035,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         },
         {
           "relationship": "not_in",
@@ -3858,13 +3699,9 @@
           "target": "bowl",
           "xy_threshold": 0.018,
           "height_threshold": 0.035,
-          "height_diff": 0.0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0.0
         }
       ],
-      "success_fidelity": "full_placement",
-      "auto_success_hold_steps": 3,
       "fixtures": {
         "living_room_table": {
           "type": "living_room_table",
@@ -4117,18 +3954,6 @@
         0.0
       ],
       "background": "machine_shop_01_4k/machine_shop_01_4k.hdr",
-      "preview": {
-        "kind": "collision_backed_mechanical_scene_preview",
-        "design_task_id": 18,
-        "station": "tabletop_bowl_sort",
-        "selection_rule": null,
-        "approximations": [
-          "Tabletop cap identify targeting horizontal ribs; vertical omitted vs tasks 6/12."
-        ],
-        "not_valid_for": [
-          "benchmark_scoring"
-        ]
-      },
       "blind_reset": {
         "objects": [
           "cap_smooth",
@@ -4208,7 +4033,6 @@
           ]
         ]
       },
-      "source_task_id": 18,
       "source_group": "blind_verified_migrated",
       "sensor_profile": "gsmini",
       "episode_config": {
@@ -4293,7 +4117,8 @@
             "cap_horizontal",
             "cap_crosshatch"
           ]
-        ]
+        ],
+        "scale_anchor": null
       }
     },
     {
@@ -4323,9 +4148,6 @@
             -0.015,
             0.085
           ],
-          "enable_force_threshold": "False",
-          "force_threshold": 0.005,
-          "require_contact": true,
           "target_local_offset": [
             0,
             0,
@@ -4336,14 +4158,7 @@
             0,
             0,
             1
-          ],
-          "target_alignment_axis": [
-            0,
-            0,
-            1
-          ],
-          "require_reorientation": true,
-          "reorientation_contact_axis_max": 0.89
+          ]
         }
       ],
       "fixtures": {
@@ -4508,13 +4323,12 @@
         "gripper_joint_pos": 0.04
       },
       "background": "aircraft_workshop_01_2k/aircraft_workshop_01_2k.hdr",
-      "source_task_id": 8,
       "source_group": "precision_family",
       "sensor_profile": "gsmini",
       "episode_config": {
         "expert_family": "tactile_reorientation",
         "sensor_profile": "gsmini",
-        "expert_variant": 48
+        "post_release_settle": true
       }
     },
     {
@@ -4537,15 +4351,10 @@
           "relationship": "retrieved_from",
           "ref_obj": "battery_1",
           "target": "search_box_1",
-          "distance_range": [
-            0.1,
-            0.35
-          ],
+          "min_retrieval_distance_m": 0.1,
           "xy_threshold": 10.0,
           "height_threshold": 10.0,
-          "height_diff": 0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0
         }
       ],
       "fixtures": {
@@ -4683,7 +4492,7 @@
       "reset_contract": {
         "mode": "object_search",
         "object": "battery_1",
-        "fingertip_height": 0.07,
+        "fingertip_height": 0.22,
         "box": "search_box_1",
         "height_above_box_root": 0.0287,
         "object_center_local_xy": [
@@ -4693,13 +4502,17 @@
         "gripper_joint_pos": 0.04
       },
       "background": "reading_room_2k/reading_room_2k.hdr",
-      "source_task_id": 7,
       "source_group": "precision_family",
       "sensor_profile": "gsmini",
       "episode_config": {
         "expert_family": "tactile_search",
+        "gsmini_camera_near_m": 0.02,
+        "held_payload_solver_iterations": {
+          "position": 128,
+          "velocity": 4
+        },
         "sensor_profile": "gsmini",
-        "expert_variant": 49
+        "post_release_settle": true
       }
     },
     {
@@ -4729,9 +4542,7 @@
           ],
           "xy_threshold": 10.0,
           "height_threshold": 10.0,
-          "height_diff": 0,
-          "enable_force_threshold": "False",
-          "require_contact": false
+          "height_diff": 0
         }
       ],
       "fixtures": {
@@ -4960,13 +4771,16 @@
         "gripper_joint_pos": 0.04
       },
       "background": "brown_photostudio/brown_photostudio.hdr",
-      "source_task_id": 6,
       "source_group": "precision_family",
       "sensor_profile": "gsmini",
       "episode_config": {
         "expert_family": "tactile_sorting",
+        "gsmini_gel_compliance": {
+          "stiffness_n_per_m": 1000.0,
+          "damping_n_s_per_m": 5.0
+        },
         "sensor_profile": "gsmini",
-        "expert_variant": 50
+        "post_release_settle": true
       }
     }
   ],

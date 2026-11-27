@@ -4,14 +4,36 @@ from __future__ import annotations
 
 from copy import deepcopy
 from contextlib import ExitStack
-from functools import lru_cache
+from functools import lru_cache, partial, update_wrapper
 
-from benchmark.catalog import object_asset
-from benchmark.backends.gsmini.geometry import _asset_geometry
+from benchmark.catalog import candidate_names, object_asset
 
 
 class PlanningFailed(RuntimeError):
     """No valid plan was found; no trajectory has been executed."""
+
+
+def initialize_motion_runtime(env):
+    """Initialize shared motion state before task-specific settings are applied."""
+    env.compact_trajectory = False
+    env.motion_free_settle_s = 0.2
+    env.insertion_path_scale = 1.0
+    env.motion_tracking_wait_s = 0.0
+    env.motion_tracking_tolerance_rad = 0.05
+    env.motion_insertion_tracking_tolerance_rad = 0.10
+    env.grasp_reference = None
+    env.grasp_center_local = None
+    env.require_grasp_orientation = False
+    env._collision_world_cache = None
+    env.record_task_observations = None
+
+
+class GSminiRuntimeMixin:
+    """Initialize runtime state before Isaac constructs and resets the scene."""
+
+    def __init__(self, *args, **kwargs):
+        initialize_motion_runtime(self)
+        super().__init__(*args, **kwargs)
 
 
 def _set_planner_seed(planner, seed):
@@ -41,8 +63,8 @@ class GSminiCollectionSession:
         self.task_key = (suite, task_id)
         self.resources = ExitStack()
         self.env = None
-        self.record_tactile = None
         self.planner = None
+        self.planner_seed = None
         self._planner_signature = None
         self._planner_capacity = None
 
@@ -58,24 +80,17 @@ class GSminiCollectionSession:
         finally:
             self.resources.close()
 
-    def bind(self, env):
-        self.env = env
-        self.record_tactile = getattr(env, "record_tactile", None)
-
-    def reset(self, suite: str, task_id: int, seed: int):
-        if (suite, task_id) != self.task_key:
-            raise ValueError("Collection session cannot change tasks")
+    def reset(self, seed: int):
         env = self.env
-        # Search wraps the tactile recorder and binds temporary candidate objects.
-        # Episode resources have restored bindings before the next reset enters.
+        # Episode resources restore temporary candidate-object bindings.
         env.episode = None
         env.grasp_reference = None
         env.grasp_center_local = None
         env.expert_success_monitor = None
         env.inserting = False
-        env.record_tactile = self.record_tactile
+        env.record_task_observations = None
         env.common_step_counter = env._sim_step_counter = 0
-        if suite == "dynamic":
+        if self.task_key[0] == "dynamic":
             from benchmark.tasks.dynamic.scene import prepare_dynamic_reset
             prepare_dynamic_reset(env, seed)
         env.reset(seed=seed)
@@ -84,17 +99,18 @@ class GSminiCollectionSession:
         from benchmark.backends.gsmini.motion import _collision_cache_sizes, _create_motion_planner
 
         worlds = (world, *cache_worlds)
-        versions = tuple(getattr(item, "_geometry_version", None) for item in worlds)
+        versions = tuple(item._geometry_version for item in worlds)
         signature = (str(env.device), options, versions)
         capacity = _collision_cache_sizes(*worlds)
         if self.planner is not None and (
-                signature != self._planner_signature or None in versions
+                signature != self._planner_signature
                 or any(count > self._planner_capacity[kind] for kind, count in capacity.items())):
             # New geometry or larger caches can change pointers captured by cuRobo.
             previous, self.planner = self.planner, None
             previous.destroy()
         if self.planner is None:
             self.planner = _create_motion_planner(env, seed, world, *cache_worlds, **options)
+            self.planner_seed = seed
             self._planner_signature, self._planner_capacity = signature, capacity
             self.planner.warmup(enable_graph=True, num_warmup_iterations=1)
         else:
@@ -104,23 +120,30 @@ class GSminiCollectionSession:
             self.planner.attachment_manager.detach()
             self.planner.update_tool_pose_criteria({"panda_hand": ToolPoseCriteria()})
             update_collision_world(self.planner, world)
-            _set_planner_seed(self.planner, seed)
+            if self.task_key != ("precision", 0):
+                _set_planner_seed(self.planner, seed)
+                self.planner_seed = seed
             self.planner.reset_seed()
         return self.planner
 
 
-def environment_contract(env, task: dict, *, suite: str, backend: str) -> dict:
+def environment_contract(env, task: dict, *, suite: str) -> dict:
     """Record the task and observation/control settings used by this episode."""
     from benchmark.scene.cameras import camera_metadata
-    from benchmark.contracts import GRIPPER_REPRESENTATION, gripper_action_metadata, joint_action_metadata
+    from benchmark.contracts import (
+        RECORDING_FORMAT, gripper_action_metadata, joint_action_metadata,
+    )
 
-    result = {"suite": suite, "task_id": task["task_id"], "backend": backend,
+    result = {"format": RECORDING_FORMAT,
+              "suite": suite, "task_id": task["task_id"], "task_name": task["task_name"], "backend": "gsmini",
               "task_definition": deepcopy(task),
-              "control_dt": env.step_dt, "cameras": camera_metadata(env.cfg.scene),
-              "gripper_action": GRIPPER_REPRESENTATION}
-    if getattr(env, "action_manager", None) is not None:
-        result["joint_action"] = joint_action_metadata(env)
-        result["gripper_action"] = gripper_action_metadata(env)
+              "control_dt": env.step_dt, "physics_dt": env.cfg.sim.dt,
+              "cameras": camera_metadata(env.cfg.scene),
+              "joint_action": joint_action_metadata(env),
+              "gripper_action": gripper_action_metadata(env)}
+    if suite == "tac_dynamic":
+        result["conveyor_reset"] = ("registered_rigid_body" if "conveyor" in env.scene.rigid_objects
+                                    else "unregistered")
     return result
 
 
@@ -153,28 +176,32 @@ def _align_grasp_point_to_pads(env, point, midpoint):
     return point - (midpoint - tcp)
 
 
-def _configure_task_scene_visuals(env, *, task=None) -> None:
+def _configure_task_scene_visuals(env, *, task) -> None:
     """Apply exposure while preserving authored Dynamic backgrounds and lights."""
     from benchmark.scene.visuals import apply_task_exposure_settings, hide_environment_visuals, replace_existing_lights
 
-    task = task if task is not None else getattr(env, "task", {})
     if not task.get("scene_layout"):
-        replace_existing_lights(env.sim.stage)
-        hide_environment_visuals(env.sim.stage)
+        from pxr import Usd
+
+        stage = env.sim.stage
+        with Usd.EditContext(stage, stage.GetSessionLayer()):
+            replace_existing_lights(stage)
+            hide_environment_visuals(stage)
     exposure_settings = apply_task_exposure_settings()
     print(f"[VISUALS] Task RTX exposure settings enabled: {exposure_settings}", flush=True)
 
 
-def initialize_task_environment(resources, env, seed: int, configure_shutdown,
-                                *, task=None) -> None:
+def initialize_task_environment(resources, env, seed: int, *, task) -> None:
     """Set up and reset collection/evaluation environments in the same order."""
+    from benchmark.backends.gsmini.execution import configure_shutdown
+
     resources.callback(env.close)
     _configure_task_scene_visuals(env, task=task)
     configure_shutdown(env)
     env.reset(seed=seed)
 
 
-def _configure_expert_env_cfg(cfg, seed: int) -> None:
+def _configure_expert_env_cfg(cfg, seed: int, task: dict | None = None) -> None:
     cfg.scene.num_envs = 1
     cfg.seed = seed
     cfg.episode_length_s = 90.0
@@ -182,17 +209,25 @@ def _configure_expert_env_cfg(cfg, seed: int) -> None:
     cfg.commands = None
     cfg.rewards = None
     cfg.curriculum = None
+    # A close surface must reach Taxim with its measured depth. Keep the optical
+    # gel calibration independent of the camera's near clipping plane.
+    near_m = (task or {}).get("episode_config", {}).get("gsmini_camera_near_m")
+    if near_m is not None:
+        for sensor in (cfg.scene.gsmini_left, cfg.scene.gsmini_right):
+            camera = sensor.sensor_camera_cfg
+            camera.clipping_range = (near_m, camera.clipping_range[1])
 
 
-def _configure_dynamic_env_cfg(cfg, seed: int, task: dict, stage, paths, root_pose) -> None:
-    """Bind an expert config to the authored conveyor scene across backends."""
+def _configure_dynamic_env_cfg(cfg, seed: int, task: dict, stage, paths, root_pose, *,
+                               conveyor_reset) -> None:
+    """Bind an expert config to the authored conveyor scene."""
     import isaaclab.sim as sim_utils
     from isaaclab.assets import RigidObjectCfg
     from pxr import Usd
-    from benchmark.scene.visuals import configure_task_lighting, stage_surface_z
+    from benchmark.scene.visuals import configure_task_lighting
     from benchmark.scene.cameras import configure_rgb_cameras
 
-    _configure_expert_env_cfg(cfg, seed)
+    _configure_expert_env_cfg(cfg, seed, task)
     cfg.sim.create_stage_in_memory = False
     # The lift task's world-height drop threshold assumes its own table origin.
     # Dynamic collectors use their measured grasp and insertion checks instead.
@@ -223,24 +258,24 @@ def _configure_dynamic_env_cfg(cfg, seed: int, task: dict, stage, paths, root_po
             spawn=None,
         ))
     conveyor_path = "/World/ConveyorBeltPhysics"
-    if task["task_id"] in (4, 6) and stage.GetPrimAtPath(conveyor_path):
+    if conveyor_reset not in ("registered_rigid_body", "unregistered"):
+        raise ValueError(f"Unknown conveyor reset mode {conveyor_reset!r}")
+    if conveyor_reset == "registered_rigid_body":
         position, quaternion = root_pose(stage, conveyor_path)
         cfg.scene.conveyor = RigidObjectCfg(
             prim_path=conveyor_path, spawn=None,
             init_state=RigidObjectCfg.InitialStateCfg(pos=position, rot=quaternion))
-    configure_task_lighting(cfg.scene, task, surface_z=stage_surface_z(stage, paths["table"]))
+    configure_task_lighting(cfg.scene, task)
 
 
 def _remap_robot_paths(scene, names, robot_path: str) -> None:
     """Bind robot-relative sensors and target frames to an authored scene robot."""
     for name in names:
-        entity = getattr(scene, name, None)
-        if entity is None:
-            continue
-        if hasattr(entity, "prim_path"):
-            entity.prim_path = entity.prim_path.replace("{ENV_REGEX_NS}/Robot", robot_path)
-        for frame in getattr(entity, "target_frames", ()):
-            frame.prim_path = frame.prim_path.replace("{ENV_REGEX_NS}/Robot", robot_path)
+        entity = getattr(scene, name)
+        entity.prim_path = entity.prim_path.replace("{ENV_REGEX_NS}/Robot", robot_path)
+        if name == "ee_frame":
+            for frame in entity.target_frames:
+                frame.prim_path = frame.prim_path.replace("{ENV_REGEX_NS}/Robot", robot_path)
 
 
 def _hold_current_arm_action(env, action) -> None:
@@ -254,35 +289,29 @@ def _hold_current_arm_action(env, action) -> None:
     )
 
 
-def reset_tabletop_task(env, task: dict, *, suite: str, seed: int,
-                        allow_in_hand: bool = False, joint_defaults=None):
+def reset_tabletop_task(env, task: dict, *, seed: int):
     """Apply the shared tabletop reset and return a command holding measured arm joints."""
     import torch
     from benchmark.scene.reset import reset_event
 
-    options = {"joint_defaults": joint_defaults} if joint_defaults is not None else {}
-    if "_eval_nominal_task" in task:
-        options["task_override"] = task
-    reset_event(env, [0], suite, task["task_id"], seed=seed,
-                object_aliases={task["obj_of_interest"][0]: "object"},
-                allow_in_hand=allow_in_hand, **options)
+    reset_event(env, [0], task, seed=seed)
     action = torch.zeros_like(env.action_manager.action)
     _hold_current_arm_action(env, action)
     return action
 
 
-def _make_env_cfg(seed: int, task: dict):
+def _make_env_cfg(seed: int, task: dict, *, recorded_contract=None):
     """Build the shared task scene from catalog assets and reset poses."""
     import isaaclab.sim as sim_utils
-    import torch
     from isaaclab.assets import AssetBaseCfg, RigidObjectCfg
-    from isaaclab.utils.math import quat_from_euler_xyz
     from benchmark.scene.reset import sample_reset
     from benchmark.scene.visuals import visual_material_cfg
     from benchmark.backends.gsmini.sensors import FrankaGsminiLiftEnvCfg
 
     cfg = FrankaGsminiLiftEnvCfg()
-    _configure_expert_env_cfg(cfg, seed)
+    _configure_expert_env_cfg(cfg, seed, task)
+    if any(goal["relationship"] == "retrieved_from" for goal in task.get("goals", ())):
+        cfg.sim.enable_scene_query_support = True
     # Keep task RGB/tactile observations; remove the inherited cube-lift terms.
     cfg.observations.policy = None
     fixture = task["fixtures"]["living_room_table"]
@@ -295,26 +324,50 @@ def _make_env_cfg(seed: int, task: dict):
     )
     cfg.scene.robot.init_state.pos = tuple(task["robot_base_pos"])
     cfg.scene.robot.init_state.rot = tuple(task["robot_base_ori"])
+    episode = task.get("episode_config", {})
+    robot_spawn = cfg.scene.robot.spawn
+    housing_offsets = episode.get("gsmini_housing_rest_offsets_m")
+    if housing_offsets:
+        from benchmark.backends.gsmini.geometry import spawn_with_housing_rest_offsets
+
+        robot_spawn.func = update_wrapper(
+            partial(spawn_with_housing_rest_offsets, spawner=robot_spawn.func, offsets_m=housing_offsets),
+            spawn_with_housing_rest_offsets)
+    if gel_compliance := episode.get("gsmini_gel_compliance"):
+        from benchmark.backends.gsmini.geometry import spawn_with_gel_compliance
+
+        robot_spawn.func = update_wrapper(
+            partial(spawn_with_gel_compliance, spawner=robot_spawn.func, compliance=gel_compliance),
+            spawn_with_gel_compliance)
     object_name = task["obj_of_interest"][0]
     contract = task.get("reset_contract") or {}
-    poses = sample_reset(task, seed, allow_in_hand=contract.get("mode") == "in_hand")
+    if contract.get("mode") in {"blind_permutation", "exchange_layout", "ball_sorting"}:
+        contact_names = candidate_names(task)
+    else:
+        contact_names = (object_name,)
+    solver = episode.get("held_payload_solver_iterations")
+    poses = sample_reset(task, seed)
 
     def object_cfg(name):
         spec = task["objects"][name]
         pose = poses[name]
-        quaternion = pose.get("quaternion_wxyz")
-        if quaternion is None:
-            quaternion = quat_from_euler_xyz(*torch.tensor(pose["euler_xyz_rad"]).unbind()).tolist()
         rigid_props = {field: spec[field] for field in (
             "linear_damping", "angular_damping") if field in spec}
+        if solver is not None and name in contact_names:
+            rigid_props.update(solver_position_iteration_count=solver["position"],
+                               solver_velocity_iteration_count=solver["velocity"])
         spawn = sim_utils.UsdFileCfg(
             usd_path=str(object_asset(spec["type"])), scale=tuple(spec["scale"]),
             rigid_props=sim_utils.RigidBodyPropertiesCfg(**rigid_props) if rigid_props else None,
             visual_material=visual_material_cfg(task, spec))
+        if "_eval_object_scale" in task:
+            from benchmark.scene.collision_geometry import spawn_scaled_usd
+            spawn.func = update_wrapper(
+                partial(spawn_scaled_usd, collision_scale=task["_eval_object_scale"]), spawn_scaled_usd)
         return RigidObjectCfg(
             prim_path=f"{{ENV_REGEX_NS}}/{name}",
             init_state=RigidObjectCfg.InitialStateCfg(
-                pos=pose["position"], rot=quaternion),
+                pos=pose["position"], rot=pose["quaternion_wxyz"]),
             spawn=spawn,
         )
 
@@ -327,14 +380,11 @@ def _make_env_cfg(seed: int, task: dict):
     from benchmark.scene.visuals import configure_task_lighting
 
     configure_task_lighting(cfg.scene, task)
-    search = contract.get("mode") in {"blind_permutation", "exchange_layout"}
-    if search or contract.get("mode") == "ball_sorting":
-        from benchmark.catalog import candidate_names as _candidate_names
-        contact_names = _candidate_names(task)
-    else:
-        contact_names = (object_name,)
     filters = [f"{{ENV_REGEX_NS}}/{name}{rigid_body_suffix(task['objects'][name]['type'])}"
                for name in contact_names]
+    if recorded_contract is not None:
+        from benchmark.contracts import configure_recorded_environment
+        configure_recorded_environment(cfg, recorded_contract)
     from benchmark.backends.gsmini.sensors import configure_contact_sensors
     configure_contact_sensors(cfg, filters, marker_target_path=(
         cfg.scene.object.prim_path + rigid_body_suffix(task['objects'][object_name]['type'])))

@@ -15,6 +15,8 @@ from tacmind0.tactile.lewm.predictor import AutoregressivePredictor
 class ActionBridge(nn.Module):
     def __init__(self, config):
         super().__init__()
+        if "input_normalization" in config:
+            raise ValueError("Unsupported Tac-FRS action bridge input normalization")
         for name in ("q01", "q99", "mean", "std", "relative_mask"):
             value = torch.tensor(config[name], dtype=torch.float32)
             if value.shape != (8,) or not torch.isfinite(value).all():
@@ -47,6 +49,8 @@ class ActionBridge(nn.Module):
 class TacFRS(nn.Module):
     def __init__(self, config):
         super().__init__()
+        if config.get("runtime_adapter") is not None:
+            raise ValueError("Unsupported Tac-FRS checkpoint runtime adapter")
         self.config = config
         if config.get("vision_residual", False):
             raise ValueError("Tac-FRS only supports tactile/action world conditioning")
@@ -160,8 +164,6 @@ class TacFRS(nn.Module):
                         "attention_mask",
                         "pixel_values",
                         "token_type_ids",
-                        "history_pixel_values",
-                        "history_mask",
                         "tactile_pixel_values",
                     )
                 },

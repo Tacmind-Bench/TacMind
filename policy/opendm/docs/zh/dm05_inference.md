@@ -233,7 +233,7 @@ robot type。默认 `observation.control_mode` 为 `joint`；需要末端位姿�
 
 ### Demo 或自定义 SFT
 
-使用训练产出的 checkpoint，并保持所有数据相关配置与训练一致。内置 demo 的命令为：
+使用训练产出的 checkpoint，并保持所有数据相关配置与训练一致。[上游示例](dm05_finetuning.md#2-理解-demo-sft-入口)的推理命令如下。
 
 ```bash
 script/dm05_launcher.sh \

@@ -33,7 +33,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/Base/Wood/Oak.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Oak/Oak.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "Oak"
                     bool inputs:project_uvw = 1 (
                         customData = {
@@ -68,7 +68,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/Base/Metals/RustedMetal.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/RustedMetal/RustedMetal.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "RustedMetal"
                     bool inputs:project_uvw = 1 (
                         customData = {
@@ -103,7 +103,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/Base/Plastics/Plastic_ABS.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Plastic_ABS/Plastic_ABS.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "Plastic_ABS"
                     bool inputs:project_uvw = 1 (
                         customData = {
@@ -138,7 +138,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/2023_1/vMaterials_2/Plastic/Plastic_Thick_Translucent.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Plastic_Thick_Translucent/Plastic_Thick_Translucent.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "plastic_blue"
                     token outputs:out (
                         renderType = "material"
@@ -155,7 +155,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/2023_1/vMaterials_2/Plastic/Plastic_Thick_Translucent.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Plastic_Thick_Translucent/Plastic_Thick_Translucent.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "plastic_sky_blue"
                     token outputs:out (
                         renderType = "material"
@@ -172,7 +172,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/2023_1/vMaterials_2/Plastic/Plastic_Thick_Translucent.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Plastic_Thick_Translucent/Plastic_Thick_Translucent.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "plastic_light_blue"
                     token outputs:out (
                         renderType = "material"
@@ -189,7 +189,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/2023_1/vMaterials_2/Plastic/Plastic_Thick_Translucent_Flakes.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Plastic_Thick_Translucent_Flakes/Plastic_Thick_Translucent_Flakes.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "plastic_sky_blue"
                     token outputs:out (
                         renderType = "material"
@@ -206,7 +206,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/2023_1/Base/Plastics/Plastic_Clear.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Plastic_Clear/Plastic_Clear.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "Plastic_Clear"
                     token outputs:out (
                         renderType = "material"
@@ -223,7 +223,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/2023_1/vMaterials_2/Plastic/Plastic_Thick_Translucent.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Plastic_Thick_Translucent/Plastic_Thick_Translucent.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "plastic_white"
                     token outputs:out (
                         renderType = "material"
@@ -240,7 +240,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/2023_1/vMaterials_2/Plastic/Plastic_Thick_Translucent_Flakes.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Plastic_Thick_Translucent_Flakes/Plastic_Thick_Translucent_Flakes.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "plastic_white"
                     token outputs:out (
                         renderType = "material"
@@ -257,7 +257,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/2023_1/Base/Plastics/Plastic.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Plastic/Plastic.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "Plastic"
                     token outputs:out (
                         renderType = "material"
@@ -274,7 +274,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/2023_1/vMaterials_2/Plastic/Plastic_Thick_Translucent_Flakes.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Plastic_Thick_Translucent_Flakes/Plastic_Thick_Translucent_Flakes.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "plastic_light_gray"
                     token outputs:out (
                         renderType = "material"
@@ -291,7 +291,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/2023_1/vMaterials_2/Plastic/Plastic_Thick_Translucent.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Plastic_Thick_Translucent/Plastic_Thick_Translucent.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "plastic_white"
                     token outputs:out (
                         renderType = "material"
@@ -308,7 +308,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/2023_1/vMaterials_2/Paint/Carpaint/Carpaint_Solid.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Carpaint_Solid/Carpaint_Solid.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "Black_Matte"
                     token outputs:out (
                         renderType = "material"
@@ -331,7 +331,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/Base/Wood/Bamboo.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Bamboo/Bamboo.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "Bamboo"
                     bool inputs:project_uvw = 1
                     float2 inputs:texture_scale = (0.25, 0.25)
@@ -348,7 +348,7 @@ def Xform "RobolabTable"
                 def Shader "Shader"
                 {
                     uniform token info:implementationSource = "sourceAsset"
-                    uniform asset info:mdl:sourceAsset = @/workspace/materials/Base/Wood/Walnut_Planks.mdl@
+                    uniform asset info:mdl:sourceAsset = @../../../../../../../../assets/materials/Walnut_Planks/Walnut_Planks.mdl@
                     uniform token info:mdl:sourceAsset:subIdentifier = "Walnut_Planks"
                     bool inputs:project_uvw = 1
                     float2 inputs:texture_scale = (0.25, 0.25)

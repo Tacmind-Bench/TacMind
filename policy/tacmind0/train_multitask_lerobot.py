@@ -26,21 +26,6 @@ def training_batch_sizes(cfg, *, world_size=None):
     return batch, 32 // (world_size * batch)
 
 
-class CompactCollator:
-    """Remove only trailing batch padding, keeping 64-token shape buckets."""
-
-    def __init__(self, collator):
-        self.collator = collator
-
-    def __call__(self, samples):
-        batch = self.collator(samples)
-        occupied = batch['attention_mask'].bool().any(dim=0).nonzero()
-        length = min(batch['input_ids'].shape[1], ((int(occupied[-1, 0]) + 64) // 64) * 64)
-        for name in ('input_ids', 'attention_mask', 'token_type_ids'):
-            batch[name] = batch[name][:, :length].contiguous()
-        return batch
-
-
 def bind_checkpoint(path, *, norm_file, processor):
     """Keep the trained policy's normalization and processor with its weights."""
     path = Path(path)
@@ -52,66 +37,93 @@ def bind_checkpoint(path, *, norm_file, processor):
 
 
 def prepare(cfg):
+    from benchmark.io import staged_directory
     from policy.tacmind0.lerobot_input import export_index
-    from policy.tacmind0.representation import require_dataset, write_contract
-    dataset, output = Path(cfg['dataset']), Path(cfg['output'])
-    require_dataset(dataset)
-    if output.exists() and (not output.is_dir() or any(output.iterdir())):
-        raise FileExistsError(f'Training preparation requires an empty output directory: {output}')
-    output.mkdir(parents=True, exist_ok=True)
-    count = export_index(dataset, output / 'episodes')
-    write_contract(output)
-    episodes = len(list((output / 'episodes').glob('*.jsonl')))
+    from policy.tacmind0.representation import write_contract
+
+    output = Path(cfg['output'])
+    if output.is_dir():
+        output = output.resolve()
+    with staged_directory(output, allow_empty=True) as staged:
+        index = staged / 'episodes'
+        count = export_index(cfg['dataset'], index)
+        write_contract(staged)
+        episodes = sum(1 for _ in index.glob('*.jsonl'))
     print(f'Prepared {episodes} LeRobot episodes and {count} frames', flush=True)
 
 
+def cache_tactile(cfg):
+    from policy.tacmind0.representation import require_weights
+    from policy.tacmind0.tactile_cache import build_tactile_cache
+
+    output = Path(cfg['output'])
+    episodes = output / 'episodes'
+    if not episodes.is_dir():
+        raise FileNotFoundError(
+            f'Prepared LeRobot episode indices are missing: {episodes}'
+        )
+    require_weights(output)
+    count = build_tactile_cache(cfg['dataset'], output / 'tactile_cache')
+    print(f'Cached {count} prepared tactile frame pairs', flush=True)
+
+
 def train(cfg):
+    if cfg.get('action_encoding') is not None:
+        raise ValueError('TacMind-0 direct training requires the native action encoding')
     world_size = int(os.environ.get('WORLD_SIZE', '1'))
     batch, accumulation = training_batch_sizes(cfg, world_size=world_size)
-    from policy.tacmind0.representation import require_dataset, require_weights
+    from policy.tacmind0.representation import (
+        require_dataset,
+        require_training_checkpoints,
+        require_weights,
+    )
 
-    require_dataset(cfg['dataset'])
-    require_weights(cfg['world_weights'])
-    require_weights(cfg['world_resources'])
+    lineage = require_dataset(cfg['dataset'], require_lineage=True)
     output = Path(cfg['output'])
+    episodes = output / 'episodes'
+    expected = {f'episode_{index:06d}.jsonl' for index in range(len(lineage['episodes']))}
+    if not expected or {path.relative_to(episodes).as_posix() for path in episodes.rglob('*.jsonl')} != expected:
+        raise ValueError(f'TacMind-0 needs a complete episode index at {episodes}. Prepare the dataset again.')
     require_weights(output)
-    base_config = Path(cfg['base']) / 'config.json'
-    if base_config.is_file() and json.loads(base_config.read_text()).get('tactile_config') is not None:
-        require_weights(cfg['base'])
-    resumes = [path for path in (output / 'policy').glob('checkpoint-*')
-               if path.is_dir() and path.name.removeprefix('checkpoint-').isdigit()]
-    if resumes:
-        require_weights(max(resumes, key=lambda path: int(path.name.removeprefix('checkpoint-'))))
+    checkpoint = require_training_checkpoints(cfg['base'], output / 'policy')
+    if checkpoint is None:
+        require_weights(cfg['world_weights'])
+        require_weights(cfg['world_resources'])
 
     from transformers import TrainerCallback, set_seed
     from tacmind0.policy.experiment import TacMind0Experiment
-    from policy.tacmind0.lerobot_input import install
+    from policy.tacmind0.lerobot_input import make_image_transforms
+    from policy.tacmind0.experiment import apply_recipe
 
     global_batch = world_size * batch * accumulation
-    install(cfg['dataset'])
-    set_seed(19)
+    set_seed(cfg.get('seed', 19))
     exp = TacMind0Experiment()
+    apply_recipe(exp, cfg.get('recipe'))
     exp.model_config.model_name_or_path = cfg['base']
     exp.model_config.chunk_size = 32
     exp.model_config.tactile_weights = cfg['world_weights']
     exp.model_config.backbone_config = str(Path(cfg['world_resources']) / 'backbone_config.json')
     exp.model_config.replace_tactile_encoder = False
-    exp.data_config.jsonl_dir = str(output / 'episodes')
+    exp.data_config.jsonl_dir = str(episodes)
     exp.data_config.image_dir = cfg['dataset']
     exp.data_config.norm_file = str(output / 'norm_stats.json')
+    tactile_cache = output / 'tactile_cache'
+    exp.data_config.image_transforms = make_image_transforms(
+        cfg['dataset'],
+        exp.data_config.marker_cache_size,
+        lineage=lineage,
+        tactile_cache=tactile_cache if tactile_cache.exists() else None,
+    )
     trainer = exp.trainer_config
     trainer.output_dir = str(output / 'policy')
-    trainer.num_train_steps = POLICY_STEPS
+    trainer.num_train_steps = cfg.get('steps', POLICY_STEPS)
     trainer.per_device_train_batch_size = batch
     trainer.gradient_accumulation_steps = accumulation
-    trainer.save_steps = SAVE_STEPS
-    trainer.logging_steps = 10
-    trainer.seed = 19
-    trainer.dataloader_num_workers = 4
-    trainer.dataloader_persistent_workers = True
+    trainer.save_steps = cfg.get('save_steps', SAVE_STEPS)
+    trainer.logging_steps = cfg.get('logging_steps', 10)
+    trainer.seed = cfg.get('seed', 19)
     trainer.fsdp1 = False
     exp.optimizer_config.base_lr = 2.5e-5
-    original = exp._initialize_train
 
     def bind(path):
         bind_checkpoint(path, norm_file=exp.data_config.norm_file,
@@ -145,18 +157,7 @@ def train(cfg):
             if state.is_world_process_zero:
                 bind(Path(args.output_dir) / f'checkpoint-{state.global_step}')
 
-    def initialize():
-        original()
-        exp.trainer.data_collator = CompactCollator(exp.trainer.data_collator)
-        if cfg.get('compile_mlp', False):
-            for layer in exp.model.model.vlm.model.language_model.layers:
-                layer.mlp.compile(fullgraph=True, dynamic=False,
-                                  options={'max_autotune': True, 'triton.cudagraphs': False,
-                                           'emulate_precision_casts': True})
-        exp.trainer.add_callback(BindingCallback())
-
-    exp._initialize_train = initialize
-    exp.train()
+    exp.train(callbacks=(BindingCallback(),), resume_from_checkpoint=checkpoint)
     if exp.trainer.is_world_process_zero():
         bind(Path(trainer.output_dir))
 
@@ -164,12 +165,14 @@ def train(cfg):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True)
-    parser.add_argument('stage', choices=('prepare', 'train'),
-                        help='prepare episode indices, then train the policy')
+    parser.add_argument('stage', choices=('prepare', 'cache-tactile', 'train'),
+                        help='prepare episode indices, optionally cache tactile frames, or train')
     args = parser.parse_args()
     cfg = json.loads(Path(args.config).read_text())
     if args.stage == 'prepare':
         prepare(cfg)
+    elif args.stage == 'cache-tactile':
+        cache_tactile(cfg)
     else:
         train(cfg)
 

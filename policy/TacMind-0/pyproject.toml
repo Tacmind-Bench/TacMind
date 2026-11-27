@@ -43,8 +43,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=9.1.1", "ruff"]
-
 attention = [
     "flash_attn",
 ]
@@ -56,36 +54,3 @@ exclude = ["tacmind0.tactile.lewm.pretraining.upstream*"]
 
 [tool.setuptools.package-data]
 "tacmind0.tactile.lewm" = ["LICENSE"]
-
-[tool.ruff]
-line-length = 88
-target-version = "py312"
-force-exclude = true
-extend-exclude = [
-    "checkpoints/**",
-    "user_checkpoints/**",
-    "wandb/**",
-    "assets/**",
-    "data/**",
-    "norm/**",
-    "tacmind0/tactile/lewm/pretraining/upstream/**",
-    "*.egg-info",
-]
-
-[tool.ruff.lint]
-select = [
-    "E",
-    "F",
-    "W",
-    "I",
-    "UP",
-    "B",
-]
-ignore = [
-    "E501",
-]
-
-[tool.ruff.format]
-quote-style = "double"
-indent-style = "space"
-line-ending = "auto"

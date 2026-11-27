@@ -1,0 +1,6 @@
+{
+  "collections": [
+    "../../data/expert/gsmini/precision0_100/collection.json",
+    "../../data/expert/gsmini/precision1_100/collection.json"
+  ]
+}

@@ -33,8 +33,6 @@
     "robobench/robots/assets/g1/g1_29dof_with_hand_only_kinematics.urdf",
     "robobench/robots/assets/gr1t2/GR1T2_fourier_hand_6dof_kinematics.urdf",
     "robobench/robots/assets/gripper/make_composites.py",
-    "robobench/robots/assets/wx250s/.asset_hash",
-    "robobench/robots/assets/wx250s/config.yaml",
     "robobench/robots/assets/wx250s/wx250s/payloads/Physics/mujoco.usda",
     "robobench/robots/assets/wx250s/wx250s/payloads/Physics/physics.usda",
     "robobench/robots/assets/wx250s/wx250s/payloads/Physics/physx.usda",
@@ -301,5 +299,8 @@
     "robobench/suites/puzzle/scenes/stack_blocks.py",
     "robobench/suites/puzzle/scenes/syringe_dosing.py"
   ],
-  "repository": "https://github.com/EmbodiedSWE/EmbodiedSWE.git"
+  "repository": "https://github.com/EmbodiedSWE/EmbodiedSWE.git",
+  "local_changes": {
+    "robobench/suites/packing/assets/clear_organic_objects/robolab_table/robolab_table.usda": "Resolve authored material references relative to the TacMind checkout."
+  }
 }

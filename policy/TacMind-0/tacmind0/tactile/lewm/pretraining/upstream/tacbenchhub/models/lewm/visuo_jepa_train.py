@@ -1,35 +1,18 @@
-"""Hydra train loop for DualEncoderJEPA (vendor SIGReg + frozen DINOv3 context).
-
-Does not edit gitignored ``third_party/le-wm/train.py``. Mosaic ``pixels``
-stay BGR ``[0, 1]`` (no ImageNet). Agentview uses RGB ImageNet. Skips z-score
-on both image columns.
-"""
+"""Train the Tac-LeWM world model on the benchmark LeRobot data."""
 
 from __future__ import annotations
 
 import os
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    import torch
-
-from tacbenchhub.data.lewm_current_vision import maybe_wrap_current_vision_dataset
-from tacbenchhub.data.lewm_visuo_tactile_dataset import (
-    ensure_force_column,
-    ensure_pixels_hardlink,
-)
-from tacbenchhub.models.lewm.mosaic_rest import maybe_wrap_rest_sub, parse_mosaic_rest_sub
-from tacbenchhub.models.lewm.multi_source_action import SOURCE_NAME_TO_ID
 from tacbenchhub.models.lewm.tactile_sequence import (
     MosaicToTactileSequence,
     parse_tactile_layout,
 )
 from tacbenchhub.models.lewm.train_entry import (
     LEWM,
-    prepare_environ,
-    require_vendor_clone,
     visuo_jepa_argv,
 )
 from tacbenchhub.models.lewm.visuo_jepa import (
@@ -52,7 +35,6 @@ from tacbenchhub.models.lewm.visuo_jepa import (
     parse_proprio_context,
     parse_vision_context,
     parse_vision_force_gate,
-    parse_vision_history,
     parse_vision_views,
     pred_action_hinge,
     pred_infonce,
@@ -76,137 +58,6 @@ PRED_MASK_ALIASES = {
     "current_energy": "energy",
     "tactile_energy": "energy",
 }
-
-
-def configure_torch_performance(
-    torch_module: Any,
-    *,
-    float32_matmul_precision: str | None = None,
-    allow_tf32: bool | None = None,
-) -> None:
-    """Apply opt-in CUDA math settings without changing model/data semantics.
-
-    The default is intentionally a no-op.  ``high``/TF32 only affect FP32
-    matrix multiplications, while the LeWM runs use bf16 mixed precision for
-    the main path.  Keeping this opt-in makes the benchmark able to compare
-    the exact vendor defaults before enabling it for production.
-    """
-    if float32_matmul_precision is not None:
-        precision = str(float32_matmul_precision).strip().lower()
-        if precision not in {"highest", "high", "medium"}:
-            raise ValueError(
-                "float32_matmul_precision must be highest, high, or medium, "
-                f"got {float32_matmul_precision!r}"
-            )
-        torch_module.set_float32_matmul_precision(precision)
-    if allow_tf32 is not None and getattr(torch_module, "cuda", None) is not None:
-        enabled = bool(allow_tf32)
-        backends = getattr(torch_module, "backends", None)
-        cuda_backend = getattr(backends, "cuda", None) if backends is not None else None
-        cudnn_backend = getattr(backends, "cudnn", None) if backends is not None else None
-        if cuda_backend is not None and hasattr(cuda_backend, "matmul"):
-            cuda_backend.matmul.allow_tf32 = enabled
-        if cudnn_backend is not None and hasattr(cudnn_backend, "allow_tf32"):
-            cudnn_backend.allow_tf32 = enabled
-
-
-def source_mix_clip_weights(
-    h5_path: Path,
-    clip_indices: Any,
-    *,
-    mix: tuple[float, ...] = (1.0, 0.5, 0.5),
-) -> torch.Tensor:
-    """Per-clip sample weights so batch mix ≈ ``source_mix_weights``.
-
-    ``mix`` is relative mass per source, in ``SOURCE_NAMES`` order.  The
-    legacy 3-tuple (tacbench:touchhd:daimon) is zero-padded for the ftp1
-    sources.  Each clip inherits the ``source_id`` of its first frame;
-    weight = target_frac[s] / n_clips[s].
-    """
-    import h5py
-    import numpy as np
-    import torch
-
-    with h5py.File(h5_path, "r") as handle:
-        if "source_id" not in handle:
-            return torch.ones(len(clip_indices), dtype=torch.double)
-        source = np.asarray(handle["source_id"][:], dtype=np.int64)
-    starts = []
-    for clip in clip_indices:
-        if isinstance(clip, tuple | list):
-            starts.append(int(clip[0]))
-        else:
-            starts.append(int(np.asarray(clip).reshape(-1)[0]))
-    starts_arr = np.asarray(starts, dtype=np.int64)
-    sid = source[np.clip(starts_arr, 0, source.shape[0] - 1)]
-    mix_arr = np.asarray(mix, dtype=np.float64)
-    if mix_arr.ndim != 1 or mix_arr.shape[0] < 3 or float(mix_arr.sum()) <= 0:
-        raise ValueError(
-            f"mix must be >=3 positive masses (SOURCE_NAMES order), got {mix}"
-        )
-    if mix_arr.shape[0] < len(SOURCE_NAME_TO_ID):
-        mix_arr = np.pad(mix_arr, (0, len(SOURCE_NAME_TO_ID) - mix_arr.shape[0]))
-    target = mix_arr / mix_arr.sum()
-    weights = np.zeros(len(sid), dtype=np.float64)
-    for s in range(len(mix_arr)):
-        mask = sid == s
-        count = int(mask.sum())
-        if count == 0:
-            continue
-        weights[mask] = target[s] / count
-    weights = np.maximum(weights, 1e-12)
-    return torch.as_tensor(weights, dtype=torch.double)
-
-
-def _active_source_ids_from_h5(cfg: Any, h5_path: Any) -> set[int]:
-    """Return the set of source ids actually present in the dataset.
-
-    Falls back to all registered sources when the file or the ``source_id``
-    column is missing, so mixed training is unaffected.  The legacy
-    three-source fallback (0/1/2) remains for older three-source H5s.
-    """
-    all_ids = set(SOURCE_NAME_TO_ID.values())
-    legacy_ids = {0, 1, 2}
-    if not h5_path:
-        return legacy_ids
-    try:
-        h5_file = Path(str(h5_path)).expanduser()
-        if not h5_file.is_file():
-            return legacy_ids
-        import h5py
-        import numpy as np
-
-        with h5py.File(h5_file, "r") as handle:
-            if "source_id" not in handle:
-                return legacy_ids
-            source = np.asarray(handle["source_id"][:], dtype=np.int64)
-        return {int(s) for s in np.unique(source).tolist()} & all_ids
-    except Exception:
-        return legacy_ids
-
-
-def _parse_source_mix(value: Any) -> tuple[float, ...] | None:
-    """Parse ``source_mix_weights`` as one weight per registered source.
-
-    Accepts 3 numbers (legacy tacbench/touchhd/daimon order) or N numbers
-    matching ``SOURCE_NAMES`` order (tacbench, touchhd, daimon,
-    ftp1_rdp, ftp1_vla_touch, ftp1_qingloong).  A 3-number spec is
-    zero-padded for the ftp1 sources so old configs keep working.
-    """
-    if value is None or value is False:
-        return None
-    if isinstance(value, str):
-        parts = [float(p) for p in value.replace(":", ",").split(",") if p.strip()]
-    else:
-        parts = [float(p) for p in value]
-    n_registered = len(SOURCE_NAME_TO_ID)
-    if len(parts) == 3 and n_registered > 3:
-        parts = parts + [0.0] * (n_registered - 3)
-    if len(parts) != n_registered:
-        raise ValueError(
-            f"source_mix_weights need 3 or {n_registered} numbers, got {value!r}"
-        )
-    return tuple(parts)
 
 
 def parse_pred_mask(value: str | None) -> str:
@@ -541,6 +392,9 @@ def _action_hinge_loss(
 
 
 def visuo_jepa_forward(self, batch, stage, cfg):
+    # Lightning can report its outer fit stage for both training and validation.
+    if stage == "fit":
+        stage = "train" if self.training else "val"
     """Vendor lejepa_forward plus optional pred_loss mask. Does not edit le-wm."""
     import torch
 
@@ -768,96 +622,6 @@ def trainable_module_pattern(
     return rf"^model\.({'|'.join(modules)})(\.|$)"
 
 
-TRAINABLE_MODULE_PATTERN = trainable_module_pattern()
-
-
-def set_data_loader_worker_threads(worker_id: int, *, threads: int) -> None:
-    """Dataloader ``worker_init_fn`` clamping per-worker torch threads.
-
-    ``threads <= 0`` falls back to 1 so a misconfigured YAML cannot spawn
-    workers that each try to use every core.
-    """
-    import torch
-
-    torch.set_num_threads(max(int(threads), 1))
-
-
-def _zscore_column(dataset: Any, column: str, *, std_floor: float = 1e-6) -> Any:
-    """Z-score a vector column, clamping std so rest-subtracted force cannot /0."""
-    import numpy as np
-    import stable_pretraining as spt
-    import torch
-    from utils import ZScoreNormalizer
-
-    data = torch.from_numpy(np.array(dataset.get_col_data(column))).float()
-    if data.ndim == 1:
-        data = data.unsqueeze(-1)
-    data = data[~torch.isnan(data).any(dim=1)]
-    mean = data.mean(0, keepdim=True).clone()
-    std = data.std(0, keepdim=True).clone().clamp_min(float(std_floor))
-    return spt.data.transforms.WrapTorchTransform(
-        ZScoreNormalizer(mean, std), source=column, target=column
-    )
-
-
-def episode_task_ids(h5_path: Path) -> list[int]:
-    """One task id per episode from SWM ``task_id[ep_offset]``."""
-    import h5py
-
-    with h5py.File(h5_path, "r") as handle:
-        n_ep = int(handle["ep_len"].shape[0])
-        if "task_id" not in handle or "ep_offset" not in handle:
-            return [0] * n_ep
-        offsets = handle["ep_offset"][:]
-        return [int(value) for value in handle["task_id"][:][offsets]]
-
-
-def stratified_episode_split(
-    task_per_episode: list[int],
-    *,
-    train_split: float,
-    seed: int,
-) -> tuple[list[int], list[int]]:
-    """90/10 episode split inside each task. No window leakage across splits."""
-    import numpy as np
-
-    by_task: dict[int, list[int]] = {}
-    for episode, task in enumerate(task_per_episode):
-        by_task.setdefault(int(task), []).append(int(episode))
-    rng = np.random.default_rng(int(seed))
-    train: list[int] = []
-    val: list[int] = []
-    for task in sorted(by_task):
-        order = np.asarray(by_task[task], dtype=np.int64)
-        rng.shuffle(order)
-        n_ep = int(order.size)
-        if n_ep == 1:
-            train.append(int(order[0]))
-            continue
-        n_train = int(round(n_ep * float(train_split)))
-        n_train = min(max(n_train, 1), n_ep - 1)
-        train.extend(int(value) for value in order[:n_train])
-        val.extend(int(value) for value in order[n_train:])
-    if not train or not val:
-        raise ValueError("stratified episode split needs at least one train and val episode")
-    return sorted(train), sorted(val)
-
-
-def subset_clips_by_episode(dataset: Any, episode_ids: set[int]) -> Any:
-    """Keep SWM windows whose episode is in ``episode_ids``."""
-    import torch
-
-    clips = getattr(dataset, "clip_indices", None)
-    if clips is None:
-        raise TypeError("dataset has no clip_indices; cannot split by episode")
-    indices = [
-        index for index, (episode, _start) in enumerate(clips) if int(episode) in episode_ids
-    ]
-    if not indices:
-        raise ValueError("episode split produced an empty subset")
-    return torch.utils.data.Subset(dataset, indices)
-
-
 def _train(cfg: Any) -> None:
     import hydra
     import lightning as pl
@@ -869,24 +633,10 @@ def _train(cfg: Any) -> None:
     from omegaconf import OmegaConf, open_dict
     from utils import SaveCkptCallback, get_column_normalizer
 
-    configure_torch_performance(
-        torch,
-        float32_matmul_precision=OmegaConf.select(
-            cfg, "performance.float32_matmul_precision", default=None
-        ),
-        allow_tf32=(
-            None
-            if OmegaConf.select(cfg, "performance.allow_tf32", default=None) is None
-            else parse_on_off(
-                OmegaConf.select(cfg, "performance.allow_tf32"), name="allow_tf32"
-            )
-        ),
-    )
+    from policy.taclewm_lerobot import LeRobotWorldDataset
+
     dataset_cfg = OmegaConf.to_container(cfg.data.dataset, resolve=True)
     dataset_name = dataset_cfg.pop("name")
-    current_vision_only = parse_on_off(
-        dataset_cfg.pop("current_vision_only", False), name="current_vision_only"
-    )
     views = parse_vision_views(
         OmegaConf.select(cfg, "model.vision_views", default="agentview")
     )
@@ -899,9 +649,6 @@ def _train(cfg: Any) -> None:
     pred_mask = parse_pred_mask(OmegaConf.select(cfg, "pred_mask", default="none"))
     residual = bool(OmegaConf.select(cfg, "model.vision_residual", default=True))
     vision_context = OmegaConf.select(cfg, "model.vision_context", default=None)
-    vision_history = parse_vision_history(
-        OmegaConf.select(cfg, "model.vision_history", default="all")
-    )
     force_context = parse_force_context(
         OmegaConf.select(cfg, "model.force_context", default="off")
     )
@@ -929,52 +676,9 @@ def _train(cfg: Any) -> None:
         vision_force_gate=vision_force_gate,
         proprio_context=proprio_context,
     )
-    h5_path = Path(str(dataset_name))
-    if h5_path.is_file():
-        import h5py
-
-        with h5py.File(h5_path, "r") as handle:
-            for meta_key in ("source_id", "has_action", "has_vision"):
-                if meta_key in handle and meta_key not in keys_to_load:
-                    keys_to_load.append(meta_key)
-            # The base config caches proprio for single-source TacBench; the
-            # cotrain merges omit that column, so drop it from the cache
-            # list when the H5 does not carry it.
-            cache_keys = dataset_cfg.get("keys_to_cache")
-            if cache_keys is not None:
-                dataset_cfg["keys_to_cache"] = [k for k in cache_keys if k in handle]
-                if dataset_cfg["keys_to_cache"] != list(cache_keys):
-                    print(
-                        "[keys_to_cache] dropped missing columns: "
-                        f"{[k for k in cache_keys if k not in handle]}",
-                        flush=True,
-                    )
     dataset_cfg["keys_to_load"] = keys_to_load
-    need_force = (
-        force_context != "off"
-        or force_pred
-        or force_repr == "magdir"
-        or vision_force_gate
-    )
-    if need_force:
-        cache = list(dataset_cfg.get("keys_to_cache") or [])
-        if "force" not in cache:
-            cache.append("force")
-        dataset_cfg["keys_to_cache"] = cache
-    if "pixels" in keys_to_load and h5_path.is_file():
-        ensure_pixels_hardlink(h5_path)
-    if need_force and h5_path.is_file():
-        ensure_force_column(h5_path)
-    cache_dir = os.environ.get("LOCAL_DATASET_DIR", None)
-    dataset = swm.data.load_dataset(
-        dataset_name, transform=None, cache_dir=cache_dir, **dataset_cfg
-    )
-    dataset = maybe_wrap_current_vision_dataset(
-        dataset,
-        enabled=current_vision_only and vision_history == "current",
-        vision_keys=vision_keys_for_views(views),
-        history_size=int(cfg.history_size),
-        num_steps=int(dataset_cfg["num_steps"]),
+    dataset = LeRobotWorldDataset(
+        dataset_name, history_size=int(cfg.history_size), **dataset_cfg
     )
     if tactile_layout == "sequence_3x3":
         tactile_transform = MosaicToTactileSequence(
@@ -1013,9 +717,6 @@ def _train(cfg: Any) -> None:
         for col in keys_to_load:
             if col in SKIP_NORMALIZER or str(col).startswith("pixels"):
                 continue
-            if col == "force":
-                transforms.append(_zscore_column(dataset, col, std_floor=1e-6))
-                continue
             transforms.append(get_column_normalizer(dataset, col, col))
         cfg.model.action_encoder.input_dim = action_encoder_input_dim(
             dataset,
@@ -1028,60 +729,18 @@ def _train(cfg: Any) -> None:
         )
 
     dataset.transform = spt.data.transforms.Compose(*transforms)
-    rest_sub = parse_mosaic_rest_sub(
-        OmegaConf.select(cfg, "model.mosaic_rest_sub", default="off")
-    )
-    if h5_path.is_file():
-        dataset = maybe_wrap_rest_sub(dataset, h5_path, rest_sub)
     rnd_gen = torch.Generator().manual_seed(cfg.seed)
-    if h5_path.is_file() and hasattr(dataset, "clip_indices"):
-        train_eps, val_eps = stratified_episode_split(
-            episode_task_ids(h5_path),
-            train_split=float(cfg.train_split),
-            seed=int(cfg.seed),
-        )
-        train_set = subset_clips_by_episode(dataset, set(train_eps))
-        val_set = subset_clips_by_episode(dataset, set(val_eps))
-    else:
-        train_set, val_set = spt.data.random_split(
-            dataset, lengths=[cfg.train_split, 1 - cfg.train_split], generator=rnd_gen
-        )
     # PyTorch only accepts prefetch_factor/persistent_workers with worker processes.
     loader_kwargs = dict(cfg.loader)
-    worker_threads = loader_kwargs.pop("worker_threads", None)
     if int(loader_kwargs.get("num_workers", 0)) == 0:
         loader_kwargs.pop("prefetch_factor", None)
         loader_kwargs.pop("persistent_workers", None)
-    elif worker_threads is not None and int(worker_threads) > 0:
-        loader_kwargs["worker_init_fn"] = partial(
-            set_data_loader_worker_threads, threads=int(worker_threads)
-        )
-    source_mix = _parse_source_mix(
-        OmegaConf.select(cfg, "source_mix_weights", default=None)
-    )
-    train_sampler = None
-    train_shuffle = True
-    if source_mix is not None and h5_path.is_file() and hasattr(train_set, "clip_indices"):
-        mix_weights = source_mix_clip_weights(
-            h5_path, train_set.clip_indices, mix=source_mix
-        )
-        train_sampler = torch.utils.data.WeightedRandomSampler(
-            weights=mix_weights,
-            num_samples=len(mix_weights),
-            replacement=True,
-            generator=rnd_gen,
-        )
-        train_shuffle = False
     train = torch.utils.data.DataLoader(
-        train_set,
+        dataset,
         **loader_kwargs,
-        shuffle=train_shuffle,
-        sampler=train_sampler,
+        shuffle=True,
         drop_last=True,
         generator=rnd_gen,
-    )
-    val = torch.utils.data.DataLoader(
-        val_set, **loader_kwargs, shuffle=False, drop_last=False
     )
 
     world_model = hydra.utils.instantiate(cfg.model)
@@ -1090,7 +749,7 @@ def _train(cfg: Any) -> None:
         world_model, "vision_context", resolve_vision_context(vision_context, residual)
     )
 
-    data_module = spt.data.DataModule(train=train, val=val)
+    data_module = spt.data.DataModule(train=train)
     world_model = spt.Module(
         model=world_model,
         sigreg=SIGReg(**cfg.loss.sigreg.kwargs),
@@ -1123,94 +782,6 @@ def _train(cfg: Any) -> None:
         },
     )
 
-    init_weights = os.environ.get("TACBENCH_INIT_WEIGHTS", "").strip()
-    if init_weights:
-        import logging
-
-        weight_path = Path(init_weights).expanduser()
-        if not weight_path.is_file():
-            raise FileNotFoundError(f"TACBENCH_INIT_WEIGHTS not found: {weight_path}")
-        if not weight_path.is_absolute():
-            raise ValueError(
-                f"TACBENCH_INIT_WEIGHTS must be absolute, got {weight_path}"
-            )
-        payload = torch.load(weight_path, map_location="cpu", weights_only=False)
-        if isinstance(payload, dict) and "state_dict" in payload:
-            payload = payload["state_dict"]
-        if not isinstance(payload, dict):
-            raise TypeError(
-                f"TACBENCH_INIT_WEIGHTS must be a state_dict, got {type(payload)}"
-            )
-        cleaned = {
-            (key[6:] if str(key).startswith("model.") else key): value
-            for key, value in payload.items()
-        }
-        incompatible = world_model.model.load_state_dict(cleaned, strict=False)
-        logging.info(
-            "Loaded TACBENCH_INIT_WEIGHTS=%s missing=%d unexpected=%d",
-            weight_path,
-            len(incompatible.missing_keys),
-            len(incompatible.unexpected_keys),
-        )
-
-        # Fine-tuning on a narrower distribution than the init weights was
-        # trained on will drift BN running stats within a single epoch,
-        # shifting every embedding.  Freeze running stats while the user is
-        # only updating weights; they can still be calibrated afterwards by
-        # a separate ``calibrate_bn`` pass if the new data is the target
-        # distribution.  Controlled by TACBENCH_INIT_FREEZE_BN (default 1).
-        freeze_bn = os.environ.get("TACBENCH_INIT_FREEZE_BN", "1").strip() not in (
-            "0",
-            "false",
-            "False",
-            "no",
-            "off",
-        )
-        if freeze_bn:
-            frozen = 0
-            for module in world_model.model.modules():
-                if isinstance(module, torch.nn.BatchNorm1d | torch.nn.SyncBatchNorm):
-                    module.track_running_stats = True
-                    module.running_mean.requires_grad_(False)
-                    module.running_var.requires_grad_(False)
-                    module.num_batches_tracked.requires_grad_(False)
-                    frozen += 1
-            logging.info(
-                "TACBENCH_INIT_FREEZE_BN froze running stats on %d BN modules",
-                frozen,
-            )
-
-        # When fine-tuning on a single-source subset, freeze the other
-        # source Linears in MultiSourceActionEmbedder and make them
-        # identity so they cannot poison the shared Embedder.  Controlled
-        # by TACBENCH_INIT_FREEZE_DEAD_SOURCES (default 1) and the
-        # dataset's actual ``source_id`` column when available.
-        freeze_dead = os.environ.get(
-            "TACBENCH_INIT_FREEZE_DEAD_SOURCES", "1"
-        ).strip() not in ("0", "false", "False", "no", "off")
-        action_encoder = getattr(world_model.model, "action_encoder", None)
-        if freeze_dead and hasattr(action_encoder, "set_active_sources"):
-            # An explicit TACBENCH_INIT_ACTIVE_SOURCES (e.g. "0" for a
-            # TacBench-only fine-tune) wins over the dataset probe, because
-            # the fine-tune H5 usually has no ``source_id`` column and the
-            # runtime ``forward`` defaults every sample to source 0.
-            explicit = os.environ.get("TACBENCH_INIT_ACTIVE_SOURCES", "").strip()
-            if explicit:
-                active = {int(s) for s in explicit.replace(":", ",").split(",") if s.strip()}
-                active_source = "explicit"
-            else:
-                active = _active_source_ids_from_h5(
-                    cfg, h5_path=getattr(cfg.data.dataset, "name", None)
-                )
-                active_source = "dataset"
-            action_encoder.set_active_sources(active)
-            logging.info(
-                "TACBENCH_INIT_FREEZE_DEAD_SOURCES froze "
-                "MultiSourceActionEmbedder to sources=%s (via %s)",
-                sorted(active),
-                active_source,
-            )
-
     run_id = cfg.get("subdir") or ""
     run_dir = Path(swm.data.utils.get_cache_dir(sub_folder="checkpoints"), run_id)
     logger = None
@@ -1221,7 +792,7 @@ def _train(cfg: Any) -> None:
     with open(run_dir / "config.yaml", "w") as handle:
         OmegaConf.save(cfg, handle)
     trainer = pl.Trainer(
-        **cfg.trainer,
+        **{**cfg.trainer, "limit_val_batches": 0},
         callbacks=[
             SaveCkptCallback(
                 run_name=cfg.output_model_name,
@@ -1231,34 +802,16 @@ def _train(cfg: Any) -> None:
                 ),
             )
         ],
-        num_sanity_val_steps=1,
         logger=logger,
         # SaveCkptCallback writes STABLEWM ``weights_epoch_*.pt``. Lightning
         # ``last.ckpt`` under ~/.cache/stable-pretraining is a second full copy.
         enable_checkpointing=False,
     )
-    ckpt_path = run_dir / f"{cfg.output_model_name}_weights.ckpt"
-    resume = os.environ.get("TACBENCH_RESUME_CKPT", "").strip()
-    weights_only = True
-    if resume:
-        ckpt_path = Path(resume).expanduser()
-        if not ckpt_path.is_file():
-            raise FileNotFoundError(f"TACBENCH_RESUME_CKPT not found: {ckpt_path}")
-        if not ckpt_path.is_absolute():
-            raise ValueError(f"TACBENCH_RESUME_CKPT must be absolute, got {ckpt_path}")
-        weights_only = False
-    elif not ckpt_path.is_file():
-        ckpt_path = None
-    # Fine-tune from TACBENCH_INIT_WEIGHTS starts a fresh optimizer; do not
-    # also pass a Lightning ckpt_path unless the user explicitly resumes.
-    if init_weights and not resume:
-        ckpt_path = None
     manager = spt.Manager(
         trainer=trainer,
         module=world_model,
         data=data_module,
-        ckpt_path=str(ckpt_path) if ckpt_path is not None else None,
-        weights_only=weights_only,
+        seed=int(cfg.seed),
     )
     manager()
 
@@ -1268,8 +821,6 @@ def run() -> None:
 
     import hydra
 
-    require_vendor_clone()
-    prepare_environ()
     sys.argv = visuo_jepa_argv(sys.argv)
     os.chdir(LEWM)
     hydra.main(version_base=None, config_path="config/train", config_name="lewm")(_train)()

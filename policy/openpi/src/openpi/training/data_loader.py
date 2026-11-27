@@ -223,6 +223,7 @@ def transform_iterable_dataset(
 def create_data_loader(
     config: _config.TrainConfig,
     *,
+    dataset: Dataset | None = None,
     sharding: jax.sharding.Sharding | None = None,
     shuffle: bool = False,
     num_batches: int | None = None,
@@ -233,6 +234,7 @@ def create_data_loader(
 
     Args:
         config: The training configuration.
+        dataset: A prepared dataset to use in place of the configured data source.
         sharding: The sharding to use for the data loader (JAX only).
         shuffle: Whether to shuffle the data.
         num_batches: Determines the number of batches to return.
@@ -242,7 +244,7 @@ def create_data_loader(
     data_config = config.data.create(config.assets_dirs, config.model)
     logging.info(f"data_config: {data_config}")
 
-    if data_config.rlds_data_dir is not None:
+    if dataset is None and data_config.rlds_data_dir is not None:
         return create_rlds_data_loader(
             data_config,
             action_horizon=config.model.action_horizon,
@@ -258,6 +260,7 @@ def create_data_loader(
         model_config=config.model,
         action_horizon=config.model.action_horizon,
         batch_size=config.batch_size,
+        dataset=dataset,
         sharding=sharding,
         shuffle=shuffle,
         num_batches=num_batches,
@@ -274,6 +277,7 @@ def create_torch_data_loader(
     action_horizon: int,
     batch_size: int,
     *,
+    dataset: Dataset | None = None,
     sharding: jax.sharding.Sharding | None = None,
     skip_norm_stats: bool = False,
     shuffle: bool = False,
@@ -288,6 +292,7 @@ def create_torch_data_loader(
         data_config: The data configuration.
         action_horizon: The action horizon.
         batch_size: The batch size.
+        dataset: A prepared dataset to transform and batch.
         sharding: The sharding to use for the data loader. If None, the data loader will
             use a single device sharding.
         skip_norm_stats: Whether to skip data normalization.
@@ -299,7 +304,11 @@ def create_torch_data_loader(
             execute in the main process.
         seed: The seed to use for shuffling the data.
     """
-    dataset = create_torch_dataset(data_config, action_horizon, model_config)
+    collate_fn = None
+    if dataset is None:
+        dataset = create_torch_dataset(data_config, action_horizon, model_config)
+    elif framework == "pytorch":
+        collate_fn = torch.utils.data.default_collate
     dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
 
     # Use TorchDataLoader for both frameworks
@@ -332,6 +341,7 @@ def create_torch_data_loader(
         num_workers=num_workers,
         seed=seed,
         framework=framework,
+        collate_fn=collate_fn,
     )
 
     return DataLoaderImpl(data_config, data_loader)
@@ -393,6 +403,7 @@ class TorchDataLoader:
         num_workers: int = 0,
         seed: int = 0,
         framework: str = "jax",
+        collate_fn=None,
     ):
         """Create a PyTorch data loader.
 
@@ -439,7 +450,7 @@ class TorchDataLoader:
             num_workers=num_workers,
             multiprocessing_context=mp_context,
             persistent_workers=num_workers > 0,
-            collate_fn=_collate_fn,
+            collate_fn=_collate_fn if collate_fn is None else collate_fn,
             worker_init_fn=_worker_init_fn,
             drop_last=True,
             generator=generator,
@@ -451,6 +462,7 @@ class TorchDataLoader:
 
     def __iter__(self):
         num_items = 0
+        sampler = self._data_loader.sampler
         while True:
             data_iter = iter(self._data_loader)
             while True:
@@ -459,6 +471,8 @@ class TorchDataLoader:
                 try:
                     batch = next(data_iter)
                 except StopIteration:
+                    if isinstance(sampler, torch.utils.data.DistributedSampler):
+                        sampler.set_epoch(sampler.epoch + 1)
                     break  # We've exhausted the dataset. Create a new iterator and start over.
                 num_items += 1
                 # For JAX, convert to sharded arrays; for PyTorch, return torch tensors

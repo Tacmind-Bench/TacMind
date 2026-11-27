@@ -25,6 +25,7 @@ class TacMind0InferenceConfig(TacFRSServingMixin, BaseInferenceConfig):
     port: int = 7897
 
     def __post_init__(self):
+        super().__post_init__()
         self.tac_frs_sessions = StreamSessions()
 
     def _initialize(self, model, *args, **kwargs):

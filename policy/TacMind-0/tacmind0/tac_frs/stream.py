@@ -42,11 +42,7 @@ class PhaseHistory:
                 .unsqueeze(0)
                 .to(parameter.device, parameter.dtype)
             )
-            cls, state = encoder.stream_step(
-                current,
-                self.phases[phase],
-                corrected_window=True,
-            )
+            cls, state = encoder.stream_step(current, self.phases[phase])
         self.phases[phase] = state
         self.latent = model.projector(cls.float())
         return self.latent

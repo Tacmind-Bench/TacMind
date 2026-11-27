@@ -26,12 +26,11 @@ OpenDM 提供了 `playground/dm05_mem_sft_demo.py` 作为可直接运行的 MEM 
 
 `demo_mem` 与 `demo` 使用同一套 `assets/demo` JSONL 和图片，并在 `opendm/dataset/demo.py` 中额外注册了 `fps: 25`。mem SFT 需要数据集 `fps` 才能采样历史帧。
 
-内置 `episode0.jsonl` 有 300 帧（15 张图片重复引用）。数据集 `fps` 为 25 时，1 FPS 的一个历史槽会回看 25 帧，因此后段 demo 样本会有 **10 张非空历史**。填满 32 槽大约需要 800 帧。32 槽是给真实 MEM 数据用的配置。
+按 [DM05 SFT 与验证指南](dm05_finetuning.md#2-理解-demo-sft-入口)下载示例数据。`episode0.jsonl` 有 300 帧（15 张图片重复引用）。数据集 `fps` 为 25 时，1 FPS 的一个历史槽会回看 25 帧，因此后段 demo 样本会有 **10 张非空历史**。填满 32 槽大约需要 800 帧。32 槽是给真实 MEM 数据用的配置。
 
 ```text
 assets/demo/
 ├── episode0.jsonl
-├── index_cache.json
 └── images/episode0/...
 ```
 

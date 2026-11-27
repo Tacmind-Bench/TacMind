@@ -7,10 +7,20 @@ Rigid pieces, contact and separation are physical; cohesion release is a rule.
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import math
 
 from benchmark.catalog import ASSETS
+
+
+def cutting_goal(task):
+    """Normalize current and recorded cutting goals without editing the task."""
+    goal = deepcopy(task["goals"][0])
+    if "target_pieces" in goal:
+        goal.pop("knife_clearance_m", None)
+        goal["knife_food_contact_threshold_n"] = task["episode_config"]["knife_food_contact_threshold_n"]
+    return goal
 
 
 def seam_clearance_m(left_vertices, right_vertices, normal):
@@ -50,58 +60,74 @@ def cut_gate(*, plane_distance_m, flesh_distance_m, normal_alignment, edge_heigh
             and contact_force_n >= config["knife_food_contact_threshold_n"])
 
 
+def cutting_collision_geometry(task, names):
+    """Load the knife edge samples and ordered food collision vertices."""
+    import numpy as np
+    from pxr import Usd, UsdGeom
+    from benchmark.catalog import object_asset
+
+    def collision_points(asset_type):
+        source = Usd.Stage.Open(str(object_asset(asset_type)))
+        return np.array(UsdGeom.Mesh(source.GetPrimAtPath("/Asset/Piece/Collision")).GetPointsAttr().Get())
+
+    points = collision_points("extra_slice_knife22r_0")
+    # Retain the upstream edge samples, rather than using the mesh AABB's tip.
+    edge = np.array([(x, float(points[abs(points[:, 0]-x) < .008, 1].min()), 0.)
+                     for x in np.linspace(0., .20, 21) if (abs(points[:, 0]-x) < .008).any()])
+    bounds = [collision_points(task["objects"][name]["type"]) for name in names]
+    return edge, bounds
+
+
 class CuttingRuntime:
     """Native fixed welds and measured geometry; never controls task-object poses."""
 
     def __init__(self, env):
         import numpy as np
-        from pxr import Gf, Usd, UsdGeom, UsdPhysics
-        from benchmark.catalog import object_asset
 
         self.env = env
         self.config = env.task["episode_config"]
         self.manifest = json.loads((ASSETS / "objects" / f"extra_{self.config['food']}" / "manifest.json").read_text())
         self.names = ["mechanism" if i == 4 else f"piece_{i}" for i in range(8)]
-        self.pieces = [env.scene[name] for name in self.names]
         self.centroids = np.array([p["centroid"] for p in self.manifest["pieces"]])
-        self.knife = env.scene["knife"]
-        stage = env.sim.stage
+        seams = [(i, i + 1, (plane, 0, 0)) for i, plane in enumerate(self.manifest["planes_x"])]
+        self._initialize_pieces("plane", seams)
+
+    def _initialize_pieces(self, joint_prefix, seams):
+        import numpy as np
+        from pxr import Gf, UsdPhysics
+
+        self.pieces = [self.env.scene[name] for name in self.names]
+        self.knife = self.env.scene["knife"]
         self.joints = []
-        for i, plane in enumerate(self.manifest["planes_x"]):
-            joint = UsdPhysics.FixedJoint.Define(stage, f"/World/envs/env_0/CutWelds/plane_{i}")
-            joint.CreateBody0Rel().SetTargets([f"/World/envs/env_0/{self.names[i]}/Piece"])
-            joint.CreateBody1Rel().SetTargets([f"/World/envs/env_0/{self.names[i+1]}/Piece"])
-            middle = [plane, 0, 0]
-            joint.CreateLocalPos0Attr(Gf.Vec3f(*(np.array(middle)-self.centroids[i])))
-            joint.CreateLocalPos1Attr(Gf.Vec3f(*(np.array(middle)-self.centroids[i+1])))
+        for index, (a, b, anchor) in enumerate(seams):
+            path = f"/World/envs/env_0/CutWelds/{joint_prefix}_{index}"
+            joint = UsdPhysics.FixedJoint.Define(self.env.sim.stage, path)
+            joint.CreateBody0Rel().SetTargets([f"/World/envs/env_0/{self.names[a]}/Piece"])
+            joint.CreateBody1Rel().SetTargets([f"/World/envs/env_0/{self.names[b]}/Piece"])
+            point = np.asarray(anchor)
+            joint.CreateLocalPos0Attr(Gf.Vec3f(*(point - self.centroids[a])))
+            joint.CreateLocalPos1Attr(Gf.Vec3f(*(point - self.centroids[b])))
             joint.CreateJointEnabledAttr(True)
             self.joints.append(joint)
-        source = Usd.Stage.Open(str(object_asset("extra_slice_knife22r_0")))
-        points = np.array(UsdGeom.Mesh(source.GetPrimAtPath("/Asset/Piece/Collision")).GetPointsAttr().Get())
-        # Retain the upstream edge samples, rather than using the mesh AABB's tip.
-        self.edge_local = np.array([(x, float(points[abs(points[:, 0]-x) < .008, 1].min()), 0)
-                                    for x in np.linspace(0, .20, 21) if (abs(points[:, 0]-x) < .008).any()])
-        self.bounds = []
-        for name in self.names:
-            source = Usd.Stage.Open(str(object_asset(env.task["objects"][name]["type"])))
-            points = np.array(UsdGeom.Mesh(source.GetPrimAtPath("/Asset/Piece/Collision")).GetPointsAttr().Get())
-            self.bounds.append(points)
+        self.edge_local, self.bounds = cutting_collision_geometry(self.env.task, self.names)
         self.reset()
 
     @staticmethod
     def rotation(q):
         from scipy.spatial.transform import Rotation
-        w, x, y, z = q
-        return Rotation.from_quat([x, y, z, w])
+        return Rotation.from_quat(q, scalar_first=True)
 
-    def reset(self):
+    def _reset_cut_history(self):
         self.cut = [False] * len(self.joints)
         for joint in self.joints:
             joint.GetJointEnabledAttr().Set(True)
         self.tool_lifted = False
         self.last_gate = {}
-        self.reference_distance = float(((self.centroids[4]-self.centroids[3])**2).sum()**.5)
         self.knife_reset_z = self.env.task["objects"]["knife"]["initial_position"][2]
+
+    def reset(self):
+        self._reset_cut_history()
+        self.reference_distance = float(((self.centroids[4]-self.centroids[3])**2).sum()**.5)
 
     def initialize_grasp(self):
         """Only reset may place the tool; the episode uses frictional grasp alone."""
@@ -120,8 +146,8 @@ class CuttingRuntime:
         self.reset_normal = knife_r.apply([0, 0, 1]).tolist()
         contract = env.task["reset_contract"]
         position = center - knife_r.apply(contract["tool_grip_local_m"])
-        x, y, z, w = knife_r.as_quat()
-        root = torch.tensor([[*position, w, x, y, z]], dtype=torch.float32, device=env.device)
+        root = torch.tensor([[*position, *knife_r.as_quat(scalar_first=True)]],
+                            dtype=torch.float32, device=env.device)
         self.knife.write_root_pose_to_sim(root)
         self.knife.write_root_velocity_to_sim(torch.zeros((1, 6), device=env.device))
         joints = robot.data.joint_pos.clone()
@@ -192,6 +218,7 @@ class CuttingRuntime:
                 or not state["all_pieces_on_board"]
                 or state["max_piece_speed_m_s"] > self.env.task["goals"][0]["max_piece_speed_m_s"]):
             raise RuntimeError(f"Cutting reset did not produce an intact settled food assembly: {state}")
+        return state
 
     def pose(self, asset):
         return (asset.data.root_pos_w[0].cpu().numpy(),
@@ -202,13 +229,12 @@ class CuttingRuntime:
         return p + r.apply(self.edge_local)
 
     def aim(self):
-        import numpy as np
         i = self.config["cut_plane_index"]
         # Each seam uses its still-connected neighbour as its own live frame.
         p, r = self.pose(self.pieces[i])
         local = (self.centroids[i] + self.centroids[i+1]) / 2
         local[0] = self.manifest["planes_x"][i]
-        return p + r.apply(local-self.centroids[i]), r, local
+        return p + r.apply(local-self.centroids[i]), r
 
     def update(self):
         import numpy as np
@@ -219,11 +245,12 @@ class CuttingRuntime:
         i = self.config["cut_plane_index"]
         if self.cut[i] or env._resetting:
             return
-        aim, r, local = self.aim()
-        edge = self.edge_world()
+        aim, r = self.aim()
+        edge = kp + kr.apply(self.edge_local)
         nearest = edge[np.linalg.norm(edge[:, :2]-aim[:2], axis=1).argmin()]
-        delta = r.inv().apply(nearest-aim)
-        normal = r.inv().apply(kr.apply([0, 0, 1]))
+        world_to_piece = r.inv()
+        delta = world_to_piece.apply(nearest-aim)
+        normal = world_to_piece.apply(kr.apply([0, 0, 1]))
         speed = max(float(p.data.root_lin_vel_w[0].norm()) for p in self.pieces)
         # Include angular motion of the measured edge, not just COM velocity.
         velocity = self.knife.data.root_lin_vel_w[0].cpu().numpy()
@@ -246,11 +273,9 @@ class CuttingRuntime:
             self.joints[i].GetJointEnabledAttr().Set(False)
             self.cut[i] = True
 
-    def metrics(self):
-        import numpy as np
+    def _measure_cut(self, board_position, world_to_board):
+        """Read the shared measurements and retain the piece geometry for each grader."""
         load = self.grasp_load_path()
-        board_p, board_r = self.pose(self.env.scene["board"])
-        board_inverse = board_r.inv()
         on_board = True
         board_clearance = math.inf
         poses, world_vertices = [], []
@@ -258,24 +283,33 @@ class CuttingRuntime:
             p, r = self.pose(asset)
             poses.append((p, r))
             world_vertices.append(p + r.apply(points))
-            vertices = board_inverse.apply(world_vertices[-1] - board_p)
-            board_clearance = min(board_clearance, float(vertices[:, 2].min()-.012))
+            vertices = world_to_board.apply(world_vertices[-1] - board_position)
+            bottom = vertices[:, 2].min()
+            board_clearance = min(board_clearance, float(bottom - .012))
             on_board &= (abs(vertices[:, 0]).max() < .23 and abs(vertices[:, 1]).max() < .17
-                         and vertices[:, 2].min() >= .012-self.config["max_food_board_penetration_m"])
-        a, ar = poses[3]
-        b, _ = poses[4]
-        separation = seam_clearance_m(world_vertices[3], world_vertices[4],
-                                     ar.apply([1, 0, 0]))
+                         and bottom >= .012 - self.config["max_food_board_penetration_m"])
         food_top = max(vertices[:, 2].max() for vertices in world_vertices)
-        return {"target_plane_released": self.cut[self.config["cut_plane_index"]],
-                "cut_count": sum(self.cut), "gap_increase_m": float(np.linalg.norm(a-b)-self.reference_distance),
-                "separation_m": separation,
-                "minimum_board_clearance_m": board_clearance,
-                "all_pieces_on_board": bool(on_board), "tool_lifted": bool(self.tool_lifted),
-                "tool_grasped": load["valid"],
-                "tool_housing_force_fraction": load["housing_force_fraction"],
-                "knife_food_contact_force_n": self.food_contact_force(),
-                "knife_clearance_m": float(self.edge_world()[:, 2].min()-food_top),
-                "max_piece_speed_m_s": max(float(p.data.root_lin_vel_w[0].norm()) for p in self.pieces),
-                "cut_mask": list(self.cut), "cut_gate": dict(self.last_gate),
-                "knife_position_w_m": self.pose(self.knife)[0].tolist()}
+        knife_position, knife_rotation = self.pose(self.knife)
+        edge = knife_position + knife_rotation.apply(self.edge_local)
+        metrics = {"cut_count": sum(self.cut), "cut_mask": list(self.cut), "cut_gate": dict(self.last_gate),
+                   "all_collision_geometry_on_board": bool(on_board), "minimum_board_clearance_m": board_clearance,
+                   "max_piece_speed_m_s": max(float(p.data.root_lin_vel_w[0].norm()) for p in self.pieces),
+                   "tool_lifted": bool(self.tool_lifted), "tool_grasped": load["valid"],
+                   "tool_housing_force_fraction": load["housing_force_fraction"],
+                   "knife_food_contact_force_n": self.food_contact_force(),
+                   "knife_clearance_m": float(edge[:, 2].min() - food_top),
+                   "knife_position_w_m": knife_position.tolist()}
+        return metrics, poses, world_vertices
+
+    def metrics(self):
+        import numpy as np
+
+        board_position, board_rotation = self.pose(self.env.scene["board"])
+        metrics, poses, vertices = self._measure_cut(board_position, board_rotation.inv())
+        a, orientation = poses[3]
+        b, _ = poses[4]
+        metrics["all_pieces_on_board"] = metrics.pop("all_collision_geometry_on_board")
+        metrics.update(target_plane_released=self.cut[self.config["cut_plane_index"]],
+                       gap_increase_m=float(np.linalg.norm(a - b) - self.reference_distance),
+                       separation_m=seam_clearance_m(vertices[3], vertices[4], orientation.apply([1, 0, 0])))
+        return metrics

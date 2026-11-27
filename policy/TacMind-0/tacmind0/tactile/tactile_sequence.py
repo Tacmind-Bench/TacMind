@@ -22,7 +22,6 @@ from typing import Any
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from .mosaic_posemb import (
     SPIRAL_DIRECTIONS,
@@ -155,96 +154,6 @@ def sequence_position_buffers(
             slot_ids.unsqueeze(0) <= slot_ids.unsqueeze(1)
         )
     return coordinates, finger_ids, slot_ids, mask
-
-
-class MosaicToTactileSequence:
-    """Split a BGR 4x4 tactile mosaic into slot-major 3x3-frame inputs.
-
-    Input can be one HWC/CHW image or a batch of HWC/CHW images.  The output
-    for one image is ``(2, 8, 3, 42, 42)`` and is deliberately BGR in
-    ``[0, 1]`` to match the existing marker-mosaic preprocessing contract.
-    The source mosaic already contains the eight stride-five history frames;
-    this transform does not sample the raw stream a second time.
-
-    A prepared dataset may store the de-interleaved cells directly as
-    ``(2, 8, 3, 42, 42)`` (or with a leading observation-window dimension).
-    That fast path only casts and scales the stored uint8 values; it avoids
-    repeating the expensive CPU resize in every DataLoader worker.
-    """
-
-    def __init__(
-        self,
-        frame_size: int = DEFAULT_FRAME_SIZE,
-        history_size: int = DEFAULT_HISTORY_SIZE,
-        history_stride: int = DEFAULT_HISTORY_STRIDE,
-    ) -> None:
-        self.frame_size = int(frame_size)
-        self.history_size = int(history_size)
-        self.history_stride = int(history_stride)
-        if self.history_size != DEFAULT_HISTORY_SIZE:
-            raise ValueError("the 4x4 TacBench mosaic currently contains exactly 8 slots")
-        if self.frame_size != DEFAULT_FRAME_SIZE:
-            raise ValueError("sequence_3x3 currently requires 42x42 tactile frames")
-        if self.history_stride <= 0:
-            raise ValueError("history_stride must be positive")
-
-    @staticmethod
-    def _as_batch(image: Any) -> tuple[torch.Tensor, bool]:
-        tensor = torch.as_tensor(image)
-        if tensor.ndim == 3:
-            if tensor.shape[0] == 3:
-                return tensor.unsqueeze(0), True
-            if tensor.shape[-1] == 3:
-                return tensor.permute(2, 0, 1).unsqueeze(0), True
-        elif tensor.ndim == 4:
-            if tensor.shape[1] == 3:
-                return tensor, False
-            if tensor.shape[-1] == 3:
-                return tensor.permute(0, 3, 1, 2), False
-        raise ValueError(f"expected HWC/CHW image, got {tuple(tensor.shape)}")
-
-    def _prepared(self, image: Any) -> torch.Tensor | None:
-        """Return a prepared sequence tensor, or ``None`` for raw mosaics."""
-        tensor = torch.as_tensor(image)
-        expected = (FINGERS, self.history_size, 3, self.frame_size, self.frame_size)
-        if tensor.ndim not in (5, 6) or tuple(tensor.shape[-5:]) != expected:
-            return None
-        values = tensor.float()
-        if tensor.dtype == torch.uint8 or float(values.max()) > 1.0:
-            values = values / 255.0
-        return values
-
-    def __call__(self, image: Any) -> torch.Tensor:
-        prepared = self._prepared(image)
-        if prepared is not None:
-            return prepared
-        tensor, squeeze = self._as_batch(image)
-        if tensor.shape[-2] != tensor.shape[-1]:
-            raise ValueError("tactile mosaic must be square")
-        source_size = int(tensor.shape[-1])
-        if source_size % 4:
-            raise ValueError(f"mosaic size must be divisible by 4, got {source_size}")
-        source_cell = source_size // 4
-        values = tensor.float()
-        if tensor.dtype == torch.uint8 or float(values.max()) > 1.0:
-            values = values / 255.0
-        cells = values.reshape(
-            values.shape[0], 3, 4, source_cell, 4, source_cell
-        ).permute(0, 2, 4, 1, 3, 5)
-        left = cells[:, :, :2].reshape(values.shape[0], 8, 3, source_cell, source_cell)
-        right = cells[:, :, 2:].reshape(values.shape[0], 8, 3, source_cell, source_cell)
-        slot_major = torch.stack((left, right), dim=2)
-        flat = slot_major.reshape(-1, 3, source_cell, source_cell)
-        resized = F.interpolate(
-            flat,
-            size=(self.frame_size, self.frame_size),
-            mode="bilinear",
-            align_corners=False,
-        )
-        output = resized.reshape(
-            values.shape[0], self.history_size, FINGERS, 3, self.frame_size, self.frame_size
-        ).permute(0, 2, 1, 3, 4, 5)
-        return output.squeeze(0) if squeeze else output
 
 
 @dataclass
@@ -495,7 +404,7 @@ class TactileSequenceEncoder(nn.Module):
         )
         return cls, state
 
-    def _current_patch_tokens(self, cells: torch.Tensor, *, legacy_interleaved: bool = False) -> torch.Tensor:
+    def _current_patch_tokens(self, cells: torch.Tensor) -> torch.Tensor:
         if cells.ndim != 5 or cells.size(1) != FINGERS:
             raise ValueError(
                 "stream_step cells must be (B,2,3,42,42), "
@@ -507,9 +416,6 @@ class TactileSequenceEncoder(nn.Module):
         flat = cells.reshape(batch * FINGERS, channels, height, width)
         patch_tokens = self._owner.embeddings.patch_embeddings(flat)
         patches = patch_tokens.size(1)
-        patch_tokens = patch_tokens.reshape(batch, FINGERS, patches, -1)
-        if legacy_interleaved:
-            patch_tokens = patch_tokens.permute(0, 2, 1, 3)
         # Coordinates and finger_ids use all left patches followed by all right.
         patch_tokens = patch_tokens.reshape(batch, -1, patch_tokens.size(-1))
         finger_ids = torch.arange(FINGERS, device=patch_tokens.device).repeat_interleave(patches)
@@ -522,13 +428,11 @@ class TactileSequenceEncoder(nn.Module):
         self,
         cells: torch.Tensor,
         state: TactileSequenceStreamState,
-        *,
-        corrected_window: bool = True,
     ) -> tuple[torch.Tensor, TactileSequenceStreamState]:
         """Encode only current L/R frames and evict the oldest cached slot."""
         if state.history_size != self.history_size:
             raise ValueError("stream state history_size does not match encoder")
-        current = self._current_patch_tokens(cells, legacy_interleaved=not corrected_window)
+        current = self._current_patch_tokens(cells)
         batch = current.size(0)
         # Spatial coordinates are fixed; only time advances with each update.
         current_coords = self.coordinates[
@@ -538,10 +442,9 @@ class TactileSequenceEncoder(nn.Module):
         prefix_coords = torch.zeros(
             (self.prefix_length, 3), device=current.device, dtype=torch.long
         )
-        if corrected_window:
-            # Historical keys retain absolute times. CLS/register queries use
-            # the current window origin to preserve relative RoPE positions.
-            prefix_coords[:, 0] = state.next_time - (self.history_size - 1) * self.time_stride
+        # Historical keys retain absolute times. CLS/register queries use
+        # the current window origin to preserve relative RoPE positions.
+        prefix_coords[:, 0] = state.next_time - (self.history_size - 1) * self.time_stride
         query_coords = torch.cat((prefix_coords, current_coords), dim=0)
         prefix = state.cls_state
         new_keys: list[torch.Tensor] = []

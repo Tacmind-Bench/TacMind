@@ -1,19 +1,28 @@
 .pytest_cache/
 .ruff_cache/
-# Tests are maintained locally and are not distributed with the repository.
+# Local tests and development files.
 /test/
+/tests/
 /policy/**/tests/
 /policy/**/test_*.py
 /policy/**/*_test.py
 /policy/**/conftest.py
+/policy/**/.pre-commit-config.yaml
+/policy/openpi/.github/
+/policy/openpi/CONTRIBUTING.md
 /tmp/
-/data/expert/
-/data/lerobot/
-/data/runs/
-/data/training_reports/
-/data/weights/
-/data/downloads/
-/data/pretraining/
+/dev/
+/reports/
+.idea/
+.vscode/
+# Generated data and run artifacts.
+/logs/
+/outputs/
+/runs/
+/checkpoints/
+/tensorboard/
+/wandb/
+/data/
 # Downloaded model payloads are distributed through the asset manifest.
 # Keep authored layers, material definitions, metadata and recipes in Git.
 /assets/**
@@ -30,8 +39,10 @@
 !/assets/robots/Franka_gsmini/**
 !/assets/sensors/GelSight_Mini/**
 !/assets/objects/pc_*/**
-!/assets/scenes/pc_assembly/**
-!/assets/objects/dex_cube/**
+/assets/objects/pc_assembly/
+/assets/scenes/pc_assembly/*
+!/assets/scenes/pc_assembly/README*.md
+!/assets/scenes/pc_assembly/ram_interface.json
 !/assets/objects/seattle_lab_table/**
 !/assets/objects/frame_prim/**
 !/assets/materials/Carpaint_Solid/**
@@ -74,6 +85,8 @@
 !/assets/objects/factory_gear_large/**
 !/assets/objects/factory_gear_medium/**
 !/assets/objects/factory_gear_small/**
+/assets/scenes/extra/scene_asset_repairs.json
+/assets/scenes/extra/visual_validation.json
 /.venv*/
 /.cache/
 /build/
@@ -82,8 +95,8 @@
 # Local dependency checkouts and delivered SDK/runtime packages.
 /third_party/*
 !/third_party/robobench/
-/data/policy_datasets/
-
+/third_party/robobench/robobench/robots/assets/wx250s/.asset_hash
+/third_party/robobench/robobench/robots/assets/wx250s/config.yaml
 # All policy sources are versioned; generated environments and model payloads are not.
 **/.venv*/
 **/.cache/
@@ -92,10 +105,8 @@
 /policy/**/outputs/
 /policy/**/wandb/
 /policy/**/logs/
-/policy/**/*.safetensors
-/policy/**/*.pt
-/policy/**/*.pth
-/policy/**/*.ckpt
+/policy/TacMind-0/assets/demo/
+/policy/opendm/assets/demo/
 /policy/**/*.bin
 /policy/**/*.onnx
 /policy/**/*.engine
@@ -107,6 +118,15 @@
 .env.*
 !.env.example
 !.env.sample
+.envrc
+.direnv/
+/.aws/
+/.ssh/
+/.netrc
+*.pem
+*.key
+*.p12
+*.pfx
 
 # Optional upstream simulator/hardware assets are fetched separately.
 /policy/openpi/third_party/aloha/aloha2/
@@ -114,13 +134,36 @@
 ._*
 .DS_Store
 
-# Generated caches remain local inside retained asset directories.
+# Generated files under both asset and code directories.
 __pycache__/
 *.py[cod]
 *.tacmind.usda
 *.tacmind-materials*.usda
 /assets/objects/shared_cutting_*/*.usda
+*.log
+*.log.*
+run_config.json
+train_config.json
+training_config.json
+conversion_metadata.json
+index_cache.json
+metrics.json
+metrics.jsonl
+results.json
+stages.json
+*.failure.json
+seed*_clipped_actions.npz
+events.out.tfevents.*
+*.h5
+*.hdf5
+*.parquet
+*.pt
+*.pth
+*.ckpt
+*.safetensors
 
 # Local agent instructions are not published.
+/.agents/
+/.codex/
 AGENT.md
 AGENTS.md

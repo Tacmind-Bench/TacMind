@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from typing import Literal
 
 import torch
-from loguru import logger
 
 from tacmind0.constants.precision import (
     BF16_MIXED_PRECISION_POLICY,
@@ -35,7 +34,7 @@ class BaseModelConfig:
     action_attn_implementation: Literal["auto", "eager", "sdpa", "flex_attention"] = (
         "sdpa"
     )
-    liger_kernel: bool = True
+    liger_kernel: bool = False
     freeze_vlm_embedding: bool = True
     vlm_gradient_checkpointing: bool = False
     ae_gradient_checkpointing: bool = False
@@ -87,10 +86,10 @@ class BaseModelConfig:
     def _apply_full_model_runtime_optimizations(
         self, model: TacMind0ForConditionalGeneration
     ) -> None:
-        if self.liger_kernel and torch.cuda.is_available():
+        if self.liger_kernel:
+            if not torch.cuda.is_available():
+                raise RuntimeError("Liger Kernel requires CUDA")
             model._apply_liger_kernel()
-        elif self.liger_kernel:
-            logger.info("CUDA unavailable; skipping Liger Kernel for TacMind0 model.")
 
     def build_model(self) -> TacMind0ForConditionalGeneration:
         model = self._load_base_checkpoint_model()

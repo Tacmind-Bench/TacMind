@@ -3,31 +3,31 @@
 from collections import deque
 from copy import deepcopy
 import math
-from numbers import Real
 
 import numpy as np
 
+from benchmark.tasks.extra.contact_assets import tabletop_height
 from benchmark.tasks.extra.contact_runtime import ContactRuntime
 from benchmark.tasks.extra.latch import contact_load
+from benchmark.tasks.extra.progress import advance_sample
 
 
-FIELDS = ('left_gel_force_n', 'right_gel_force_n', 'gel_up_force_n', 'cradle_force_n',
-          'housing_contact_load_n', 'other_robot_force_n', 'robot_force_n',
-          'table_force_n', 'table_up_force_n', 'lift_clearance_m',
-          'rod_axis_tilt_rad', 'end_cap_support', 'release_clearance_m', 'placement_xy_error_m',
-          'penetration_m', 'object_speed_m_s', 'angular_speed_rad_s')
+def max_cradle_distance(goal):
+    """Keep the far edge of the authored beside-cradle placement area."""
+    return math.hypot(*goal['placement_offset_local_m'][:2]) + goal['placement_tolerance_m']
 
 
 class StandProgress:
     """Require an unsupported grasp, controlled seating and a clear release."""
 
     def __init__(self, task):
-        self.task, self.kind = task, 'stand'
+        self.task = task
         self.goal, self.config = task['goals'][0], task['success_config']
+        self.max_cradle_distance = max_cradle_distance(self.goal)
         self.reset()
 
     def reset(self):
-        self.samples = self.motion_samples = 0
+        self.samples = 0
         self.elapsed = 0.
         self.last_sample = None
         self.grasp_time = self.seat_time = self.stable_time = self.gap = 0.
@@ -38,26 +38,9 @@ class StandProgress:
         self.weight_time = self.weight_impulse = 0.
         self.result = {'success': False, 'reason': 'standing transfer not observed'}
 
-    def update(self, sample, dt, *, sample_id=None, advanced=True):
-        if isinstance(dt, bool) or not math.isfinite(dt) or not 0 < dt <= self.task['episode_config']['physics_dt']+1e-12:
-            raise ValueError('Standing history requires positive physics-rate samples')
-        if not advanced:
+    def update(self, sample, dt, *, sample_id, advanced=True):
+        if not advance_sample(self, sample_id, advanced):
             return deepcopy(self.result)
-        if type(sample_id) is not int or sample_id < 1:
-            raise ValueError('Standing physics sample IDs must be positive integers')
-        if sample_id == self.last_sample:
-            return deepcopy(self.result)
-        if sample_id != self.samples+1:
-            raise ValueError('Standing physics sample IDs must be consecutive')
-        for field in FIELDS:
-            value = sample.get(field)
-            valid = (type(value) is bool if field == 'end_cap_support' else
-                     isinstance(value,Real) and not isinstance(value,bool)
-                     and math.isfinite(value) and (field == 'lift_clearance_m' or value >= 0.))
-            if not valid:
-                raise ValueError(f'Missing or invalid standing metric: {field}')
-        self.last_sample = sample_id
-        self.samples += 1
         self.elapsed += dt
         goal, limit = self.goal, self.config['contact_threshold_n']
         if self.elapsed > self.task['episode_config']['timeout_s']:
@@ -93,11 +76,14 @@ class StandProgress:
         if self.armed:
             if sample['cradle_force_n'] >= goal['max_forbidden_load_n']:
                 self.invalid_reason = self.invalid_reason or 'rod returned to cradle support'
-            self.motion_samples += int(not self.seated)
-            cap = (supported and upright and sample['end_cap_support']
-                   and sample['placement_xy_error_m'] <= goal['placement_tolerance_m'])
-            if supported and not cap:
-                self.invalid_reason = self.invalid_reason or 'rod touched down on its side or tilted end'
+            beside = (sample['outside_cradle_footprint'] and sample['cradle_distance_xy_m'] <= self.max_cradle_distance
+                      if 'outside_cradle_footprint' in sample else
+                      sample['placement_xy_error_m'] <= goal['placement_tolerance_m'])
+            on_end = upright and sample['end_cap_support']
+            cap = supported and on_end and beside
+            if supported and not cap and self.invalid_reason is None:
+                self.invalid_reason = ('rod touched down outside the placement area beside the cradle'
+                                       if on_end else 'rod touched down on its side or tilted end')
             if not self.seated:
                 self.gap = 0. if two else self.gap+dt
                 if self.gap > goal['max_contact_gap_s']+1e-12:
@@ -153,9 +139,19 @@ def end_cap_support(points, position, orientation, length, tolerance):
 class StandRuntime(ContactRuntime):
     """Reuse the existing native observer; add standing-task measurements only."""
 
+    def reset(self):
+        from benchmark.backends.gsmini.geometry import _asset_geometry
+        cradle = self.env.task['objects']['cradle']
+        self.cradle_origin, orientation = self.pose('cradle')
+        self.cradle_frame = orientation.inv()
+        self.cradle_bounds = np.asarray(_asset_geometry(cradle['type'])) * cradle['scale']
+        super().reset()
+
     def _sample(self, dt):
         state = super()._sample(dt)
         p, r = self.pose()
+        local_xy = self.cradle_frame.apply(p - self.cradle_origin)[:2]
+        low, high = self.cradle_bounds[:, :2]
         normal, tangent = self.force('support_contact')
         _, distances = self.contact_points('support_contact')
         loaded_points, _ = self.contact_points('support_contact', loaded_only=True)
@@ -176,6 +172,8 @@ class StandRuntime(ContactRuntime):
                      rod_axis_tilt_rad=math.acos(float(np.clip(abs(r.apply([0,0,1])[2]),0,1))),
                      end_cap_support=end_cap_support(loaded_points,p,r,self.geometry['length_m'],self.goal['cap_contact_tolerance_m']),
                      release_clearance_m=self._robot_clearance(p,r),
+                     cradle_distance_xy_m=float(np.linalg.norm(local_xy)),
+                     outside_cradle_footprint=bool(np.any((local_xy < low) | (local_xy > high))),
                      placement_xy_error_m=float(np.linalg.norm((p-standing_target(self.env))[:2])),
                      penetration_m=max(0., -float(distances.min())) if len(distances) else 0.,
                      housing_contact_load_n=housing, other_robot_force_n=float(other))
@@ -184,21 +182,12 @@ class StandRuntime(ContactRuntime):
 
 def supported_reset_poses(env, poses):
     """Position the unchanged rod on the actual native table support plane."""
-    import omni.physx
     from pxr import Usd, UsdGeom, UsdPhysics
     from benchmark.scene.collision_geometry import mesh_geometry
 
     poses = deepcopy(poses)
     pose = poses['mechanism']
-    heights = []
-    def hit(item):
-        if '/Table/' in item.collision:
-            heights.append(float(item.position[2]))
-        return True
-    omni.physx.get_physx_scene_query_interface().raycast_all(
-        (float(pose['position'][0]),float(pose['position'][1]),1.), (0.,0.,-1.), 1., hit)
-    if not heights:
-        raise RuntimeError('No native tabletop beneath the standing rod')
+    height = tabletop_height(pose['position'], missing="No native tabletop beneath the standing rod")
     root = env.sim.stage.GetPrimAtPath('/World/envs/env_0/mechanism')
     cache = UsdGeom.XformCache()
     vertices = []
@@ -210,7 +199,7 @@ def supported_reset_poses(env, poses):
             vertices.append(mesh.vertices)
     if not vertices:
         raise RuntimeError('Standing rod has no explicit collision support geometry')
-    poses['cradle']['position'][2] = float(max(heights)+.0002)
+    poses['cradle']['position'][2] = height + .0002
     from benchmark.tasks.extra.interaction import _rotation
     relative = _rotation(poses['cradle']['quaternion_wxyz']).inv()*_rotation(pose['quaternion_wxyz'])
     vertices = relative.apply(np.concatenate(vertices))
@@ -225,7 +214,7 @@ def standing_target(env):
     from scipy.spatial.transform import Rotation
     pose = env.reset_poses['mechanism']
     q = pose['quaternion_wxyz']
-    axis = Rotation.from_quat([*q[1:],q[0]]).apply([0.,0.,1.])
+    axis = Rotation.from_quat(q, scalar_first=True).apply([0.,0.,1.])
     yaw = math.atan2(axis[1],axis[0])
     point = np.asarray(pose['position'])+Rotation.from_euler('z',yaw).apply(
         env.task['goals'][0]['placement_offset_local_m'])
@@ -254,7 +243,7 @@ def pickup_preload(env, motion):
     env.action[:,-1] = 1.
     robot = env.scene['robot']
     quaternion = robot.data.body_quat_w[0,robot.body_names.index('panda_hand')].cpu().tolist()
-    frame = Rotation.from_quat([*quaternion[1:],quaternion[0]])
+    frame = Rotation.from_quat(quaternion, scalar_first=True)
     _move(env,motion,grasp_point(env),
           frame.as_euler('xyz')[2],duration=.4,quaternion=quaternion,converge=True)
     # The checked jaw floor remains authoritative even if that load is unreachable.
@@ -316,8 +305,7 @@ def _rotate_balanced(env, motion, position, yaw, quaternion):
     """Reorient through a slow collision-checked path for the held rod."""
     from benchmark.tasks.extra.gsmini_contact import _balance_grasp, _grasp_load, _move, _state
 
-    _move(env, motion, position, yaw, duration=6., quaternion=quaternion,
-          converge=True, grasp=True, planned=True, payload=True, repeat_factor=1)
+    _move(env, motion, position, yaw, quaternion=quaternion, grasp=True, planned=True, payload=True)
     _balance_grasp(env, motion, limit=.002, step=.0002, relative=.05)
     _grasp_load(env, _state(env))
 
@@ -347,7 +335,7 @@ def _align_standing(env, motion, quaternions):
         correction = Rotation.from_rotvec(vector/sine*min(angle,.1))
         frame = env.scene['ee_frame'].data
         current = _rotation(frame.target_quat_w[0,0].cpu().tolist())
-        q = (correction*current).as_quat()[[3,0,1,2]].tolist()
+        q = (correction*current).as_quat(scalar_first=True).tolist()
         point = frame.target_pos_w[0,0].cpu().numpy().copy()
         _move(env, motion, point, 0., duration=1., quaternion=q,
               converge=True, rotation_tolerance=.005, grasp=True)
@@ -422,7 +410,7 @@ def _release_standing(env, motion, position, yaw, quaternion):
 
 
 def execute_stand(env, motion):
-    """Diagnostic robot attempt; deliberately not registered as a ready expert."""
+    """Lift, seat and release the rod using the measured standing-task progress."""
     from benchmark.tasks.extra.gsmini_contact import _move, _hold, _step, _settle_success
     from benchmark.tasks.extra.interaction import path_quaternions
     path = interaction_path(env)
@@ -430,7 +418,7 @@ def execute_stand(env, motion):
     env.expert_phase = 0
     env.action[:,-1] = 1.
     for i in (0,1):
-        _move(env,motion,*path[i],duration=2.,quaternion=quaternions[i],converge=True,planned=i==0)
+        _move(env,motion,*path[i],duration=None if i == 0 else 2.0,quaternion=quaternions[i],converge=True,planned=i==0)
     env.expert_phase = 1
     pickup_preload(env,motion)
     _move(env,motion,*path[2],duration=3.,quaternion=quaternions[2],converge=True,grasp=True)
@@ -440,8 +428,7 @@ def execute_stand(env, motion):
     _rotate_balanced(env, motion, path[3][0], path[3][1], quaternions[3])
     _hold(env,motion,.25,grasp=True)
     env.expert_phase = 2
-    _move(env,motion,*path[4],duration=3.,quaternion=quaternions[4],converge=True,grasp=True,
-          planned=True,payload=True,repeat_factor=1)
+    _move(env,motion,*path[4],quaternion=quaternions[4],grasp=True,planned=True,payload=True)
     _align_standing(env,motion,quaternions)
     p = env.scene['ee_frame'].data.target_pos_w[0,0].detach().cpu().numpy().copy()
     for _ in range(240):

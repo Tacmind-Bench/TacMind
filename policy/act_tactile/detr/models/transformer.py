@@ -8,7 +8,7 @@ Copy-paste from torch.nn.Transformer with modifications:
     * decoder returns a stack of activations from all decoding layers
 """
 import copy
-from typing import Optional, List
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -44,48 +44,17 @@ class Transformer(nn.Module):
         self._reset_parameters()
 
         self.d_model = d_model
-        self.nhead = nhead
 
     def _reset_parameters(self):
         for p in self.parameters():
             if p.dim() > 1:
                 nn.init.xavier_uniform_(p)
 
-    def forward(self,
-                src,
-                mask,
-                query_embed,
-                pos_embed,
-                latent_input=None,
-                proprio_input=None,
-                additional_pos_embed=None):
-        # TODO flatten only when input has H and W
-        # if len(src.shape) == 4:  # has H and W
-        #     # flatten NxCxHxW to HWxNxC
-        #     bs, c, h, w = src.shape
-        #     src = src.flatten(2).permute(2, 0, 1)
-        #     pos_embed = pos_embed.flatten(2).permute(2, 0, 1).repeat(1, bs, 1)
-        #     query_embed = query_embed.unsqueeze(1).repeat(1, bs, 1)
-        #     # mask = mask.flatten(1)
-
-        #     additional_pos_embed = additional_pos_embed.unsqueeze(1).repeat(1, bs, 1)  # seq, bs, dim
-        #     pos_embed = torch.cat([additional_pos_embed, pos_embed], axis=0)
-
-        #     addition_input = torch.stack([latent_input, proprio_input], axis=0)
-        #     src = torch.cat([addition_input, src], axis=0)
-        # else:
-        #     assert len(src.shape) == 3
-        #     # flatten NxHWxC to HWxNxC
-        #     bs, hw, c = src.shape
-        #     src = src.permute(1, 0, 2)
-        #     pos_embed = pos_embed.unsqueeze(1).repeat(1, bs, 1)
-        #     query_embed = query_embed.unsqueeze(1).repeat(1, bs, 1)
-
-        bs, c, hw = src.shape # [N, D, HW]
+    def forward(self, src, query_embed, pos_embed, latent_input, proprio_input, additional_pos_embed):
+        bs = src.shape[0]
         src = src.permute(2, 0, 1) # [N, D, HW] -> [HW, N, D]
         pos_embed = pos_embed.permute(2, 0, 1).repeat(1, bs, 1) # [N, D, HW] -> [HW, N, D]
         query_embed = query_embed.unsqueeze(1).repeat(1, bs, 1)
-        # mask = mask.flatten(1)
 
         additional_pos_embed = additional_pos_embed.unsqueeze(1).repeat(1, bs, 1)  # seq, bs, dim
         pos_embed = torch.cat([additional_pos_embed, pos_embed], axis=0)
@@ -94,10 +63,9 @@ class Transformer(nn.Module):
         src = torch.cat([addition_input, src], axis=0)
 
         tgt = torch.zeros_like(query_embed)
-        memory = self.encoder(src, src_key_padding_mask=mask, pos=pos_embed)
-        hs = self.decoder(tgt, memory, memory_key_padding_mask=mask, pos=pos_embed, query_pos=query_embed)
-        hs = hs.transpose(1, 2)
-        return hs
+        memory = self.encoder(src, pos=pos_embed)
+        hs = self.decoder(tgt, memory, pos=pos_embed, query_pos=query_embed)
+        return hs.transpose(1, 2)
 
 
 class TransformerEncoder(nn.Module):
@@ -105,7 +73,6 @@ class TransformerEncoder(nn.Module):
     def __init__(self, encoder_layer, num_layers, norm=None):
         super().__init__()
         self.layers = _get_clones(encoder_layer, num_layers)
-        self.num_layers = num_layers
         self.norm = norm
 
     def forward(self,
@@ -129,7 +96,6 @@ class TransformerDecoder(nn.Module):
     def __init__(self, decoder_layer, num_layers, norm=None, return_intermediate=False):
         super().__init__()
         self.layers = _get_clones(decoder_layer, num_layers)
-        self.num_layers = num_layers
         self.norm = norm
         self.return_intermediate = return_intermediate
 
@@ -161,29 +127,32 @@ class TransformerDecoder(nn.Module):
         if self.norm is not None:
             output = self.norm(output)
             if self.return_intermediate:
-                intermediate.pop()
-                intermediate.append(output)
-
-        if self.return_intermediate:
-            return torch.stack(intermediate)
-
-        return output.unsqueeze(0)
+                intermediate[-1] = output
+        return torch.stack(intermediate) if self.return_intermediate else output.unsqueeze(0)
 
 
-class TransformerEncoderLayer(nn.Module):
+class _AttentionLayer(nn.Module):
+    need_weights = True
+    has_cross_attention = False
 
     def __init__(self, d_model, nhead, dim_feedforward=2048, dropout=0.1, activation="relu", normalize_before=False):
         super().__init__()
+        # Keep the native registration order for seeded initialization and existing checkpoints.
         self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
-        # Implementation of Feedforward model
+        if self.has_cross_attention:
+            self.multihead_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
         self.linear1 = nn.Linear(d_model, dim_feedforward)
         self.dropout = nn.Dropout(dropout)
         self.linear2 = nn.Linear(dim_feedforward, d_model)
 
         self.norm1 = nn.LayerNorm(d_model)
         self.norm2 = nn.LayerNorm(d_model)
+        if self.has_cross_attention:
+            self.norm3 = nn.LayerNorm(d_model)
         self.dropout1 = nn.Dropout(dropout)
         self.dropout2 = nn.Dropout(dropout)
+        if self.has_cross_attention:
+            self.dropout3 = nn.Dropout(dropout)
 
         self.activation = _get_activation_fn(activation)
         self.normalize_before = normalize_before
@@ -191,33 +160,32 @@ class TransformerEncoderLayer(nn.Module):
     def with_pos_embed(self, tensor, pos: Optional[Tensor]):
         return tensor if pos is None else tensor + pos
 
+    def _self_attention(self, value, pos: Optional[Tensor], mask: Optional[Tensor], padding_mask: Optional[Tensor]):
+        query = key = self.with_pos_embed(value, pos)
+        attended = self.self_attn(query, key, value=value, attn_mask=mask, key_padding_mask=padding_mask,
+                                  need_weights=self.need_weights)[0]
+        return self.dropout1(attended)
+
+    def _feedforward(self, value):
+        return self.linear2(self.dropout(self.activation(self.linear1(value))))
+
+
+class TransformerEncoderLayer(_AttentionLayer):
     def forward_post(self,
                      src,
                      src_mask: Optional[Tensor] = None,
                      src_key_padding_mask: Optional[Tensor] = None,
                      pos: Optional[Tensor] = None):
-        q = k = self.with_pos_embed(src, pos)
-        src2 = self.self_attn(q, k, value=src, attn_mask=src_mask, key_padding_mask=src_key_padding_mask)[0]
-        src = src + self.dropout1(src2)
-        src = self.norm1(src)
-        src2 = self.linear2(self.dropout(self.activation(self.linear1(src))))
-        src = src + self.dropout2(src2)
-        src = self.norm2(src)
-        return src
+        src = self.norm1(src + self._self_attention(src, pos, src_mask, src_key_padding_mask))
+        return self.norm2(src + self.dropout2(self._feedforward(src)))
 
     def forward_pre(self,
                     src,
                     src_mask: Optional[Tensor] = None,
                     src_key_padding_mask: Optional[Tensor] = None,
                     pos: Optional[Tensor] = None):
-        src2 = self.norm1(src)
-        q = k = self.with_pos_embed(src2, pos)
-        src2 = self.self_attn(q, k, value=src2, attn_mask=src_mask, key_padding_mask=src_key_padding_mask)[0]
-        src = src + self.dropout1(src2)
-        src2 = self.norm2(src)
-        src2 = self.linear2(self.dropout(self.activation(self.linear1(src2))))
-        src = src + self.dropout2(src2)
-        return src
+        src = src + self._self_attention(self.norm1(src), pos, src_mask, src_key_padding_mask)
+        return src + self.dropout2(self._feedforward(self.norm2(src)))
 
     def forward(self,
                 src,
@@ -229,29 +197,16 @@ class TransformerEncoderLayer(nn.Module):
         return self.forward_post(src, src_mask, src_key_padding_mask, pos)
 
 
-class TransformerDecoderLayer(nn.Module):
+class TransformerDecoderLayer(_AttentionLayer):
+    has_cross_attention = True
 
-    def __init__(self, d_model, nhead, dim_feedforward=2048, dropout=0.1, activation="relu", normalize_before=False):
-        super().__init__()
-        self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
-        self.multihead_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
-        # Implementation of Feedforward model
-        self.linear1 = nn.Linear(d_model, dim_feedforward)
-        self.dropout = nn.Dropout(dropout)
-        self.linear2 = nn.Linear(dim_feedforward, d_model)
-
-        self.norm1 = nn.LayerNorm(d_model)
-        self.norm2 = nn.LayerNorm(d_model)
-        self.norm3 = nn.LayerNorm(d_model)
-        self.dropout1 = nn.Dropout(dropout)
-        self.dropout2 = nn.Dropout(dropout)
-        self.dropout3 = nn.Dropout(dropout)
-
-        self.activation = _get_activation_fn(activation)
-        self.normalize_before = normalize_before
-
-    def with_pos_embed(self, tensor, pos: Optional[Tensor]):
-        return tensor if pos is None else tensor + pos
+    def _cross_attention(self, target, memory, query_pos: Optional[Tensor], pos: Optional[Tensor],
+                         mask: Optional[Tensor], padding_mask: Optional[Tensor]):
+        attended = self.multihead_attn(query=self.with_pos_embed(target, query_pos),
+                                       key=self.with_pos_embed(memory, pos), value=memory,
+                                       attn_mask=mask, key_padding_mask=padding_mask,
+                                       need_weights=self.need_weights)[0]
+        return self.dropout2(attended)
 
     def forward_post(self,
                      tgt,
@@ -262,21 +217,10 @@ class TransformerDecoderLayer(nn.Module):
                      memory_key_padding_mask: Optional[Tensor] = None,
                      pos: Optional[Tensor] = None,
                      query_pos: Optional[Tensor] = None):
-        q = k = self.with_pos_embed(tgt, query_pos)
-        tgt2 = self.self_attn(q, k, value=tgt, attn_mask=tgt_mask, key_padding_mask=tgt_key_padding_mask)[0]
-        tgt = tgt + self.dropout1(tgt2)
-        tgt = self.norm1(tgt)
-        tgt2 = self.multihead_attn(query=self.with_pos_embed(tgt, query_pos),
-                                   key=self.with_pos_embed(memory, pos),
-                                   value=memory,
-                                   attn_mask=memory_mask,
-                                   key_padding_mask=memory_key_padding_mask)[0]
-        tgt = tgt + self.dropout2(tgt2)
-        tgt = self.norm2(tgt)
-        tgt2 = self.linear2(self.dropout(self.activation(self.linear1(tgt))))
-        tgt = tgt + self.dropout3(tgt2)
-        tgt = self.norm3(tgt)
-        return tgt
+        tgt = self.norm1(tgt + self._self_attention(tgt, query_pos, tgt_mask, tgt_key_padding_mask))
+        attended = self._cross_attention(tgt, memory, query_pos, pos, memory_mask, memory_key_padding_mask)
+        tgt = self.norm2(tgt + attended)
+        return self.norm3(tgt + self.dropout3(self._feedforward(tgt)))
 
     def forward_pre(self,
                     tgt,
@@ -287,21 +231,10 @@ class TransformerDecoderLayer(nn.Module):
                     memory_key_padding_mask: Optional[Tensor] = None,
                     pos: Optional[Tensor] = None,
                     query_pos: Optional[Tensor] = None):
-        tgt2 = self.norm1(tgt)
-        q = k = self.with_pos_embed(tgt2, query_pos)
-        tgt2 = self.self_attn(q, k, value=tgt2, attn_mask=tgt_mask, key_padding_mask=tgt_key_padding_mask)[0]
-        tgt = tgt + self.dropout1(tgt2)
-        tgt2 = self.norm2(tgt)
-        tgt2 = self.multihead_attn(query=self.with_pos_embed(tgt2, query_pos),
-                                   key=self.with_pos_embed(memory, pos),
-                                   value=memory,
-                                   attn_mask=memory_mask,
-                                   key_padding_mask=memory_key_padding_mask)[0]
-        tgt = tgt + self.dropout2(tgt2)
-        tgt2 = self.norm3(tgt)
-        tgt2 = self.linear2(self.dropout(self.activation(self.linear1(tgt2))))
-        tgt = tgt + self.dropout3(tgt2)
-        return tgt
+        tgt = tgt + self._self_attention(self.norm1(tgt), query_pos, tgt_mask, tgt_key_padding_mask)
+        attended = self._cross_attention(self.norm2(tgt), memory, query_pos, pos, memory_mask, memory_key_padding_mask)
+        tgt = tgt + attended
+        return tgt + self.dropout3(self._feedforward(self.norm3(tgt)))
 
     def forward(self,
                 tgt,
@@ -332,7 +265,7 @@ def build_transformer(args):
         num_encoder_layers=args.enc_layers,
         num_decoder_layers=args.dec_layers,
         normalize_before=args.pre_norm,
-        return_intermediate_dec=True,
+        return_intermediate_dec=getattr(args, "return_intermediate_dec", True),
     )
 
 

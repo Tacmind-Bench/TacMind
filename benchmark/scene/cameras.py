@@ -81,14 +81,6 @@ def camera_metadata(scene) -> dict:
     return metadata
 
 
-def configure_camera_shapes(scene, shapes):
-    """Restore recorded RGB sizes without changing calibrated tactile resolution."""
-    for name, shape in shapes.items():
-        sensor = getattr(scene, name)
-        if not name.startswith("gsmini_"):
-            sensor.height, sensor.width = shape[:2]
-
-
 def camera_cfg(name: str, prim_path: str, *, suite: str | None = None,
                override: dict | None = None):
     """Use Isaac Lab's tiled RGB camera for simulation observations."""
@@ -163,32 +155,3 @@ def vision_observations_cfg():
         enable_corruption = False
 
     return VisionObservationsCfg()
-
-
-def add_preview_cameras(stage, robot_path: str, *, suite: str | None = None) -> None:
-    """Author the same camera optics in a preview's session layer."""
-    from pxr import Gf, Usd, UsdGeom
-
-    specs = camera_specs(suite)
-    with Usd.EditContext(stage, stage.GetSessionLayer()):
-        for name, path in (("agentview", f"{robot_path}/agentview"),
-                           ("wristview", f"{robot_path}/panda_hand/wristview")):
-            spec = specs[name]
-            camera = UsdGeom.Camera.Define(stage, path)
-            camera.GetPrim().SetDisplayName(spec.get("name", name))
-            ops = camera.GetOrderedXformOps()
-            if ops:
-                if [op.GetOpName() for op in ops] != ["xformOp:translate", "xformOp:orient"]:
-                    raise ValueError(f"Unexpected camera transform at {path}")
-                translate, orient = ops
-            else:
-                translate, orient = camera.AddTranslateOp(), camera.AddOrientOp()
-            translate.Set(Gf.Vec3d(*spec["position"]))
-            w, x, y, z = spec["rotation"]
-            orient.Set(Gf.Quatf(w, Gf.Vec3f(x, y, z)))
-            camera.CreateFocalLengthAttr(spec["focal_length"])
-            camera.CreateHorizontalApertureAttr(spec["horizontal_aperture"])
-            camera.CreateVerticalApertureAttr(
-                spec["horizontal_aperture"] * spec["resolution"][1] / spec["resolution"][0]
-            )
-            camera.CreateClippingRangeAttr(Gf.Vec2f(*spec["clipping_range"]))

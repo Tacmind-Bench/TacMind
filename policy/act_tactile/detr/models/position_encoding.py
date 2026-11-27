@@ -6,8 +6,6 @@ import math
 import torch
 from torch import nn
 
-from ..util.misc import NestedTensor
-
 
 
 class PositionEmbeddingSine(nn.Module):
@@ -28,12 +26,7 @@ class PositionEmbeddingSine(nn.Module):
         self.scale = scale
 
     def forward(self, tensor):
-        x = tensor
-        # mask = tensor_list.mask
-        # assert mask is not None
-        # not_mask = ~mask
-
-        not_mask = torch.ones_like(x[0, [0]])
+        not_mask = torch.ones_like(tensor[:1, 0])
         y_embed = not_mask.cumsum(1, dtype=torch.float32)
         x_embed = not_mask.cumsum(2, dtype=torch.float32)
         if self.normalize:
@@ -41,7 +34,7 @@ class PositionEmbeddingSine(nn.Module):
             y_embed = y_embed / (y_embed[:, -1:, :] + eps) * self.scale
             x_embed = x_embed / (x_embed[:, :, -1:] + eps) * self.scale
 
-        dim_t = torch.arange(self.num_pos_feats, dtype=torch.float32, device=x.device)
+        dim_t = torch.arange(self.num_pos_feats, dtype=torch.float32, device=tensor.device)
         dim_t = self.temperature**(2 * (dim_t // 2) / self.num_pos_feats)
 
         pos_x = x_embed[:, :, :, None] / dim_t
@@ -67,22 +60,16 @@ class PositionEmbeddingLearned(nn.Module):
         nn.init.uniform_(self.row_embed.weight)
         nn.init.uniform_(self.col_embed.weight)
 
-    def forward(self, tensor_list: NestedTensor):
-        x = tensor_list.tensors
-        h, w = x.shape[-2:]
-        i = torch.arange(w, device=x.device)
-        j = torch.arange(h, device=x.device)
-        x_emb = self.col_embed(i)
-        y_emb = self.row_embed(j)
-        pos = torch.cat([
-            x_emb.unsqueeze(0).repeat(h, 1, 1),
-            y_emb.unsqueeze(1).repeat(1, w, 1),
-        ], dim=-1).permute(2, 0, 1).unsqueeze(0).repeat(x.shape[0], 1, 1, 1)
-        return pos
+    def forward(self, features: torch.Tensor):
+        h, w = features.shape[-2:]
+        i = torch.arange(w, device=features.device)
+        j = torch.arange(h, device=features.device)
+        x_emb = self.col_embed(i).unsqueeze(0).expand(h, -1, -1)
+        y_emb = self.row_embed(j).unsqueeze(1).expand(-1, w, -1)
+        return torch.cat((x_emb, y_emb), dim=-1).permute(2, 0, 1).unsqueeze(0)
 
 
 def build_position_encoding(args):
-    # print(args.keys())
     N_steps = args.hidden_dim // 2
     if args.position_embedding in ('v2', 'sine'):
         # TODO find a better way of exposing other arguments

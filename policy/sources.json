@@ -15,6 +15,6 @@
     "url": "https://github.com/univtac/UniVTAC.git",
     "commit": "0dafa10262e22f486f160a55d6f11aeab12d8e7b",
     "subtree": "policy/ACT",
-    "local_changes": "Model subset only; training and evaluation use policy/adapters/act_tactile.py."
+    "local_changes": "ACT Tactile bundles its DETR model in policy/act_tactile/detr and uses policy/adapters/act_tactile.py."
   }
 }

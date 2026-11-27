@@ -26,12 +26,11 @@ OpenDM provides `playground/dm05_mem_sft_demo.py` as a ready-to-run MEM SFT entr
 
 `demo_mem` uses the same `assets/demo` JSONL and images as `demo`, and adds `fps: 25` in `opendm/dataset/demo.py`. Mem SFT needs a registered `fps` to sample history.
 
-The bundled `episode0.jsonl` has 300 frames (15 image files reused). At 25 FPS, a 1 FPS history slot looks back 25 frames, so later demo samples get **10 non-empty history images**. Filling all 32 slots would need about 800 frames. The 32-slot setting is for real MEM data.
+Fetch the demo files by following the [DM05 SFT guide](dm05_finetuning.md#2-understand-the-demo-sft-entry). Its `episode0.jsonl` contains 300 frames (15 image files reused). At 25 FPS, a 1 FPS history slot looks back 25 frames, so later demo samples get **10 non-empty history images**. Filling all 32 slots would need about 800 frames. The 32-slot setting is for real MEM data.
 
 ```text
 assets/demo/
 ├── episode0.jsonl
-├── index_cache.json
 └── images/episode0/...
 ```
 

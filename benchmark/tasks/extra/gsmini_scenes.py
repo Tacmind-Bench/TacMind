@@ -11,38 +11,56 @@ import math
 from pathlib import Path
 from types import SimpleNamespace
 
+from benchmark.scene.collision_geometry import bounds_corners
+from benchmark.tasks.success import GoalNotReached
+
 PHASES = ("settle", "approach", "grasp", "lift", "transport", "insert",
           "actuate", "release", "retreat", "verify")
 _FAST_MOTION_SCENES = {"coffee", "stack_blocks", "classify_objects", "bulb"}
 
 def _rotation(quaternion):
-    """Convert live WXYZ tensors to SciPy's XYZW convention."""
+    """Read live WXYZ tensors as SciPy rotations."""
     from scipy.spatial.transform import Rotation
-    q = quaternion.detach().cpu().numpy()
-    return Rotation.from_quat([*q[1:], q[0]])
+    return Rotation.from_quat(quaternion.detach().cpu().numpy(), scalar_first=True)
 
 
-def _nearest_grasp_quaternion(quaternion, reference):
-    """Parallel jaws admit a half-turn about approach; avoid a wrist-limit branch."""
+def _nearest_grasp_quaternion(quaternion, reference, yaw_symmetry=2):
+    """Choose the nearest grasp among the object's equivalent approach rotations."""
     from scipy.spatial.transform import Rotation
-    goal = Rotation.from_quat([*quaternion[1:], quaternion[0]])
-    current = Rotation.from_quat([*reference[1:], reference[0]])
-    choices = (goal, goal * Rotation.from_euler("z", math.pi))
-    chosen = min(choices, key=lambda r: (current.inv()*r).magnitude())
-    x, y, z, w = chosen.as_quat()
-    return [w, x, y, z]
+    goal = Rotation.from_quat(quaternion, scalar_first=True)
+    current = Rotation.from_quat(reference, scalar_first=True)
+    choices = goal * Rotation.create_group(f"C{yaw_symmetry}", axis="Z")
+    errors = (current.inv()*choices).magnitude()
+    chosen = choices[errors.argmin()]
+    return chosen.as_quat(scalar_first=True).tolist()
+
+
+def _step_until(motion, predicate, seconds):
+    """Check the current state and the state after each allowed simulation step."""
+    for _ in range(math.ceil(seconds / motion.env.step_dt)):
+        if predicate():
+            return True
+        motion.step()
+    return bool(predicate())
 
 
 class RobotMotion:
     """Existing bounded Panda IK and collision planning; commands only, no state writes."""
 
-    def __init__(self, env, app, on_step=None):
+    def __init__(self, env, app, on_step):
         from benchmark.backends.gsmini.motion import _make_pose_controller
         self.env, self.app = env, app
         self.on_step, self.grasp_env = on_step, None
+        self._gripper_corners = None
         env.step_observer = self._observe
         self.controller = _make_pose_controller(env)
         self.phase("settle")
+
+    @property
+    def gripper_corners(self):
+        if self._gripper_corners is None:
+            self._gripper_corners = _gripper_collision_corners(self.env.cfg)
+        return self._gripper_corners
 
     def _observe(self):
         if self.on_step is not None:
@@ -51,24 +69,26 @@ class RobotMotion:
             from benchmark.backends.gsmini.motion import _check_grasp_motion
             self.grasp_env.common_step_counter = self.env.common_step_counter
             _check_grasp_motion(self.grasp_env)
+            if self.env.task["source"]["scene"] in {"stack_blocks", "classify_objects"}:
+                block = self.grasp_env.scene["object"]
+                gel = self.contact_forces(block).norm(dim=-1)
+                case = self.contact_forces(block, kind="case").norm(dim=-1)
+                if not bool(((gel >= 0.1) & (gel > case)).all()):
+                    raise GoalNotReached(f"Block is not supported by both gels: gel={gel.tolist()}, case={case.tolist()}")
 
     def phase(self, name):
         self.env.expert_phase = PHASES.index(name)
 
     def wait(self, predicate, label, *, seconds=3.):
-        for _ in range(math.ceil(seconds / self.env.step_dt)):
-            if bool(predicate()):
-                return
-            self.step()
-        if not bool(predicate()):
-            raise RuntimeError(f"Extra scene stage unverified: {label}")
+        if not _step_until(self, predicate, seconds):
+            raise GoalNotReached(f"Extra scene stage unverified: {label}")
 
     def step(self):
         if not self.app.is_running() or self.env.sim.is_stopped():
             raise RuntimeError("Simulation closed during Extra scene expert")
         _, _, _, truncated, info = self.env.step(self.env.action)
         if truncated.any():
-            raise RuntimeError("Extra scene expert timed out")
+            raise GoalNotReached("Extra scene expert timed out")
         return info["task_success"]
 
     def hold(self, seconds):
@@ -96,7 +116,7 @@ class RobotMotion:
                 return
             holding_pod = (kind == "coffee" and self.grasp_env is not None
                            and self.grasp_env.scene["object"] is env.upstream_scene.pod)
-            targets = _hand_pose_joint_target(env, self.controller, goal, center_joints=True,
+            targets = _hand_pose_joint_target(self.controller, goal, center_joints=True,
                 max_joint_step=.08 if not holding_pod and kind in _FAST_MOTION_SCENES else .04)
             env.action[:, :arm.action_dim] = arm.position_actions(targets)
             self.step()
@@ -139,17 +159,15 @@ class RobotMotion:
         left, right = pad_centers_world(self.env)
         midpoint = ((left + right) / 2)[0].detach().cpu().numpy()
         actual = _rotation(self.env.scene["ee_frame"].data.target_quat_w[0, 0])
-        desired = Rotation.from_quat([*quaternion[1:], quaternion[0]])
+        desired = Rotation.from_quat(quaternion, scalar_first=True)
         target = point - desired.apply(actual.inv().apply(midpoint - self.tcp()))
-        if not hasattr(self, "gripper_corners"):
-            self.gripper_corners = _gripper_collision_corners(self.env.cfg)
         # Thin keys and pens lie below the gel centre's table clearance. Pinch
         # their upper edge with the lower gel, keeping the actual housing clear.
         floor = self.env.upstream_scene.cfg.surface_z + float(self.env.scene.env_origins[0, 2])
         target[2] = max(target[2], floor - desired.apply(self.gripper_corners)[:, 2].min() + .001)
         return target
 
-    def close_on(self, asset, *, seconds=3., load_bearing=True, contact_kind="gel"):
+    def close_on(self, asset, *, seconds=3., load_bearing=True):
         """Progressive physical closure, stopping only after bilateral gel contact."""
         self.phase("grasp")
         # Weight is a preload target, not a friction/load test: the housing can
@@ -162,42 +180,40 @@ class RobotMotion:
             kind == "bulb" and self.env.task_result["stages"]["engaged"] >= 1.) else .5
         stable, closed_contact = 0, 0
         for _ in range(math.ceil(seconds / self.env.step_dt)):
-            if stable == 0 or contact_kind == "case":
+            if stable == 0:
                 step = .1
                 if kind in {"coffee", "bulb"}:
-                    force = self.contact_forces(asset, kind=contact_kind).norm(dim=-1)
+                    force = self.contact_forces(asset).norm(dim=-1)
                     if bool((force < .005).all()):
                         step = .2
                 self.env.action[:, -1] = (self.env.action[:, -1] - step).clamp(min=-1.)
             self.step()
-            forces = (self.contact_forces(asset) if contact_kind == "gel" else
-                      self.contact_forces(asset, kind=contact_kind)).norm(dim=-1)
+            forces = self.contact_forces(asset).norm(dim=-1)
             stable = stable + 1 if bool((forces >= minimum_force).all()) else 0
             at_limit = bool((self.env.action[:, -1] <= -1.).all())
-            threshold = minimum_force if contact_kind == "case" else .05
-            closed_contact = closed_contact + 1 if at_limit and bool((forces >= threshold).all()) else 0
-            if ((contact_kind == "gel" and stable >= 3)
-                    or closed_contact >= math.ceil(closed_hold / self.env.step_dt)):
+            closed_contact = closed_contact + 1 if at_limit and bool((forces >= .05).all()) else 0
+            if stable >= 3 or closed_contact >= math.ceil(closed_hold / self.env.step_dt):
                 if load_bearing:
                     from benchmark.backends.gsmini.motion import _tcp_object_pose
-                    self.grasp_env = SimpleNamespace(cfg=self.env.cfg, step_dt=self.env.step_dt, scene={
+                    self.grasp_env = SimpleNamespace(cfg=self.env.cfg, step_dt=self.env.step_dt,
+                        grasp_center_local=None, require_grasp_orientation=False, scene={
                         "object": asset, "robot": self.env.scene["robot"], "ee_frame": self.env.scene["ee_frame"]})
                     self.grasp_env.grasp_reference = _tcp_object_pose(self.grasp_env)
                 return
-        raise RuntimeError(f"Extra scene grasp lacks sustained bilateral {contact_kind} contact: {asset.cfg.prim_path}; "
+        raise GoalNotReached(f"Extra scene grasp lacks sustained bilateral gel contact: {asset.cfg.prim_path}; "
                            f"forces={forces.tolist()}, preload_target={minimum_force:.3f} N")
 
 
-    def planned(self, position, quaternion=(0., 1., 0., 0.), *, exclude=(), payload=None, velocity_scale=1.):
+    def planned(self, position, quaternion=(0., 1., 0., 0.), *, payload=None, velocity_scale=1.):
         import torch
         from benchmark.backends.gsmini.workspace import read_collision_world, grasp_poses
-        from benchmark.backends.gsmini.motion import _create_motion_planner, _plan_pose, _attach_payload_spheres, _planner_joint_state
+        from benchmark.backends.gsmini.motion import _create_motion_planner, _plan_pose, _planner_joint_state
         from benchmark.backends.gsmini.sensors import planner_robot
         env = self.env
         payload_names = {name for name, asset in env.scene.rigid_objects.items() if asset is payload}
         paths = tuple(getattr(env.cfg.scene, name).prim_path
                       for name in env.cfg.extra_scene_asset_names
-                      if name not in {*exclude, *payload_names, "ground", "light"})
+                      if name not in {*payload_names, "ground", "light"})
         world = read_collision_world(env, obstacle_paths=paths)
         def robot_config(value):
             config = planner_robot(value, attached_sphere_count=16 if payload is not None else 4)
@@ -206,24 +222,11 @@ class RobotMotion:
             for name in locks:
                 locks[name] = float(robot.data.joint_pos[0, robot.joint_names.index(name)])
             return config
-        from unittest.mock import patch
-        from curobo._src.geom.data.data_mesh import MeshData, WarpMeshCache
-        def load_mesh(data, mesh):
-            import numpy as np
-            import warp as wp
-            vertices, faces = mesh.get_mesh_data()
-            v = wp.array(vertices, dtype=wp.vec3, device=data._wp_device)
-            f = wp.array(np.ravel(faces), dtype=wp.int32, device=data._wp_device)
-            # Warp 1.10.1 SAH crashes/hangs on the original stapler scan.
-            # Median indexes the identical vertices and triangles.
-            native = wp.Mesh(points=v, indices=f, bvh_constructor="median")
-            return WarpMeshCache(mesh.name, native.id, v, f, native)
-        with patch.object(MeshData, "_load_mesh_to_warp", load_mesh):
-            kind = env.task["source"]["scene"]
-            holding_pod = kind == "coffee" and payload is env.upstream_scene.pod
-            planner_options = {"trajectory_knots": 6} if kind in _FAST_MOTION_SCENES and not holding_pod else {}
-            planner = _create_motion_planner(env, 0, world, robot_config=robot_config, velocity_scale=velocity_scale,
-                **planner_options)
+        kind = env.task["source"]["scene"]
+        holding_pod = kind == "coffee" and payload is env.upstream_scene.pod
+        planner_options = {"trajectory_knots": 6} if kind in _FAST_MOTION_SCENES and not holding_pod else {}
+        planner = _create_motion_planner(env, 0, world, robot_config=robot_config, velocity_scale=velocity_scale,
+            **planner_options)
         attached = False
         try:
             if payload is not None:
@@ -232,7 +235,7 @@ class RobotMotion:
                 geometry = read_collision_world(env, obstacle_paths=(payload.cfg.prim_path,))
                 attached = True
                 manager = planner.attachment_manager
-                _attach_payload_spheres(manager, manager.attach,
+                manager.attach(
                     _planner_joint_state(env.scene["robot"], planner), list(geometry.objects),
                     num_spheres=16, sphere_fit_type=SphereFitType.VOXEL,
                     world_objects_pose_offset=Pose.from_list([0,0,0,1,0,0,0], planner.device_cfg))
@@ -251,6 +254,8 @@ class RobotMotion:
             self.grasp_env = None
         self.env.action[:, -1] = command
         if command == 1.:
+            from benchmark.backends.gsmini.motion import _gripper_at_open_target
+
             # Match tabletop experts' two measured open samples, using Extra scene's
             # step so an earned goal does not abort the remaining release.
             robot = self.env.scene["robot"]
@@ -259,31 +264,26 @@ class RobotMotion:
             opened = 0
             for _ in range(math.ceil(seconds / self.env.step_dt)):
                 self.step()
-                error = float((robot.data.joint_pos[:, ids] - target).abs().max())
-                if not math.isfinite(error):
-                    raise RuntimeError("Nonfinite gripper state during opening")
-                opened = opened + 1 if error <= .001 else 0
+                opened = opened + 1 if _gripper_at_open_target(robot, ids, target) else 0
                 if opened >= 2:
                     return
-            raise RuntimeError("Extra scene gripper did not fully open before retreat")
+            raise GoalNotReached("Extra scene gripper did not fully open before retreat")
         else:
             self.hold(seconds)
 
-    def take(self, asset, *, point=None, quaternion=(0., 1., 0., 0.), yaw_symmetry=2,
-             planned_lift=False, contact_kind="gel"):
+    def take(self, asset, *, point, quaternion, yaw_symmetry=2,
+             planned_lift=False):
         import numpy as np
         from scipy.spatial.transform import Rotation
         from benchmark.backends.gsmini.environment import PlanningFailed
-        if yaw_symmetry not in (2, 4):
-            raise ValueError("Grasp yaw symmetry must be 2 (parallel jaws) or 4 (square faces)")
         quaternion = _nearest_grasp_quaternion(quaternion,
-            self.env.scene["ee_frame"].data.target_quat_w[0, 0].cpu().tolist())
-        rotation = Rotation.from_quat([*quaternion[1:], quaternion[0]])
+            self.env.scene["ee_frame"].data.target_quat_w[0, 0].cpu().tolist(), yaw_symmetry)
+        rotation = Rotation.from_quat(quaternion, scalar_first=True)
         candidates = [quaternion]
         for angle in ((180., 90., 270.) if yaw_symmetry == 4 else (180.,)):
-            x, y, z, w = (rotation * Rotation.from_euler("z", angle, degrees=True)).as_quat()
-            candidates.append([w, x, y, z])
-        point = asset.data.root_pos_w[0].detach().cpu().numpy().copy() if point is None else np.array(point)
+            candidates.append((rotation * Rotation.from_euler("z", angle, degrees=True))
+                              .as_quat(scalar_first=True).tolist())
+        point = np.array(point)
         before = float(asset.data.root_pos_w[0, 2])
         kind = self.env.task["source"]["scene"]
         self.phase("approach")
@@ -303,24 +303,21 @@ class RobotMotion:
                 point = aligned
                 break
         self.move(point, quaternion, seconds=4., tolerance=.001, angular_tolerance=math.radians(1.))
-        if contact_kind == "gel":
-            self.close_on(asset)
-        else:
-            self.close_on(asset, contact_kind=contact_kind)
+        self.close_on(asset)
         self.phase("lift")
         lift = point + [0., 0., .06 if kind == "stack_blocks" else .09]
         if planned_lift:
+            # Clear the support before planning with the block attached.
+            self.move(point + [0., 0., .015], quaternion, tolerance=.002)
             self.planned(lift, quaternion, payload=asset)
         else:
             self.move(lift, quaternion, seconds=4., tolerance=.008)
         if float(asset.data.root_pos_w[0, 2]) - before < .025:
-            raise RuntimeError("Extra scene grasp did not physically lift the object")
+            raise GoalNotReached("Extra scene grasp did not physically lift the object")
         self.hold(.2 if kind == "coffee" else .4)
-        forces = (self.contact_forces(asset) if contact_kind == "gel" else
-                  self.contact_forces(asset, kind=contact_kind)).norm(dim=-1)
-        threshold = .05 if contact_kind == "gel" else max(.1, float(asset.root_physx_view.get_masses().sum())*9.81)
-        if not bool((forces >= threshold).all()):
-            raise RuntimeError("Extra scene object slipped from the physical grasp")
+        forces = self.contact_forces(asset).norm(dim=-1)
+        if not bool((forces >= .05).all()):
+            raise GoalNotReached("Extra scene object slipped from the physical grasp")
 
 
     def body_target(self, asset, position, quaternion):
@@ -337,7 +334,7 @@ class RobotMotion:
         return goal.position[0].cpu().numpy(), goal.quaternion[0].cpu().tolist()
 
     def place(self, asset, position, quaternion=(1., 0., 0., 0.), *, release=True,
-              approach_height=.12, release_check=None):
+              approach_height=.12, retreat_height=.12):
         self.phase("transport")
         point, rotation = self.body_target(asset, position, quaternion)
         self.planned(point + [0., 0., approach_height], rotation, payload=asset)
@@ -351,28 +348,20 @@ class RobotMotion:
             self.phase("retreat")
             from curobo.types import Pose
             from benchmark.tasks.success import PoseStabilityWindow
-            # Confirm for 0.5 s while retreating. A task-owned check verifies its
-            # native goal; other placements use the same pose window as tabletop tasks.
-            # Late motion or a native-goal miss resets the confirmation.
+            # Confirm for 0.5 s while retreating, using the tabletop pose window.
+            # Late motion resets the confirmation.
             def pose():
                 return Pose(asset.data.root_pos_w, asset.data.root_quat_w)
             window = PoseStabilityWindow(pose(), step_dt=self.env.step_dt)
             previous = self.on_step
-            verified = 0
             def observe_release():
-                nonlocal verified
                 if previous is not None:
                     previous()
                 window.observe(pose())
-                if release_check is not None:
-                    verified = verified+1 if bool(release_check()) else 0
             self.on_step = observe_release
             try:
-                self.move(point + [0., 0., .12], rotation)
-                if release_check is None:
-                    self.wait(lambda: window.ready, "released object stability", seconds=.7)
-                else:
-                    self.wait(lambda: verified >= window.steps, "released object native goal")
+                self.move(point + [0., 0., retreat_height], rotation)
+                self.wait(lambda: window.ready, "released object stability", seconds=.7)
             finally:
                 self.on_step = previous
 
@@ -385,10 +374,10 @@ def _blocks(env, motion):
     for index, (name, asset) in enumerate(scene.blocks.items()):
         point, hand_q = _site_grasp((name, asset, (-cfg.block_size/2, 0., 0.),
                                     (cfg.block_size/2, 0., 0.), None))
-        # The close sorting arc can drive local lift IK into a wrist limit.
-        # Plan that lift with the held block's geometry on the robot.
-        motion.take(asset, point=point, quaternion=hand_q, yaw_symmetry=4,
-                    planned_lift=not stacking)
+        # Opposite corners fit inside the active pads. A flat face spans the housing rim.
+        hand_q = (Rotation.from_quat(hand_q, scalar_first=True)
+                  * Rotation.from_euler("z", 45, degrees=True)).as_quat(scalar_first=True)
+        motion.take(asset, point=point, quaternion=hand_q, yaw_symmetry=4, planned_lift=True)
         if stacking:
             target = [*cfg.pad_pos, cfg.surface_z + cfg.block_size * (index + .5) + .001]
         else:
@@ -397,8 +386,9 @@ def _blocks(env, motion):
         # These graders require upright faces, not a prescribed yaw. Preserve
         # the measured yaw instead of demanding an unnecessary wrist rewind.
         yaw = _rotation(asset.data.root_quat_w[0]).as_euler("xyz")[2]
-        q = Rotation.from_euler("z", yaw).as_quat()
-        motion.place(asset, origin + target, quaternion=[q[3], *q[:3]], approach_height=.03 if stacking else .12)
+        q = Rotation.from_euler("z", yaw).as_quat(scalar_first=True).tolist()
+        motion.place(asset, origin + target, quaternion=q, approach_height=.03 if stacking else .12,
+                     retreat_height=cfg.block_size + .015)
 
 
 def _site_grasp(site):
@@ -415,8 +405,8 @@ def _site_grasp(site):
         jaw[2] = 0.
         jaw /= np.linalg.norm(jaw)
         down = np.array([0., 0., -1.])
-        q = Rotation.from_matrix(np.stack((np.cross(jaw, down), jaw, down), axis=1)).as_quat()
-        return point, [q[3], *q[:3]]
+        q = Rotation.from_matrix(np.stack((np.cross(jaw, down), jaw, down), axis=1)).as_quat(scalar_first=True)
+        return point, q.tolist()
     a,b = np.asarray(lo),np.asarray(hi)
     axis = frame.apply(b-a)
     down = np.array([0.,0.,-1.])
@@ -424,8 +414,8 @@ def _site_grasp(site):
     if np.linalg.norm(jaw) < 1e-6:
         raise RuntimeError("The grip band cannot be approached with a top-down parallel jaw")
     jaw /= np.linalg.norm(jaw)
-    hand = Rotation.from_matrix(np.stack((np.cross(jaw,down),jaw,down),axis=1)).as_quat()
-    return asset.data.root_pos_w[0].cpu().numpy()+frame.apply((a+b)/2), [hand[3],*hand[:3]]
+    hand = Rotation.from_matrix(np.stack((np.cross(jaw,down),jaw,down),axis=1)).as_quat(scalar_first=True)
+    return asset.data.root_pos_w[0].cpu().numpy()+frame.apply((a+b)/2), hand.tolist()
 
 
 def _thread_sweep(motion, axis, angle, pose, measure, *, until=None):
@@ -446,7 +436,8 @@ def _thread_sweep(motion, axis, angle, pose, measure, *, until=None):
             proposed = motion.controller.compute(position, quaternion, jacobian*weights, joints)
             return joints+(proposed-joints)*weights
 
-        controller = SimpleNamespace(set_command=motion.controller.set_command, compute=coordinated_compute)
+        controller = SimpleNamespace(set_command=motion.controller.set_command, compute=coordinated_compute,
+                                     robot_binding=motion.controller.robot_binding)
     previous, actual, pending, stable = measure(), 0., 0., 0
     sign = math.copysign(1., angle)
     for _ in range(math.ceil((abs(angle)/.65+1.)/env.step_dt)):
@@ -457,10 +448,10 @@ def _thread_sweep(motion, axis, angle, pose, measure, *, until=None):
         previous = current
         pending = min(abs(angle), pending+speed*env.step_dt, max(0., actual)+(1.2 if bulb and until is None else .5))
         position, desired = pose(sign*pending)
-        quaternion = desired.as_quat()[[3, 0, 1, 2]].tolist()
+        quaternion = desired.as_quat(scalar_first=True).tolist()
         goal = grasp_poses(env, torch.as_tensor(position, dtype=torch.float32,
             device=env.device).reshape(1,3), quaternion=quaternion)
-        targets = _hand_pose_joint_target(env, controller, goal,
+        targets = _hand_pose_joint_target(controller, goal,
             center_joints=True, max_joint_step=.35 if bulb else .30)
         env.action[:, :arm.action_dim] = arm.position_actions(targets)
         motion.step()
@@ -469,15 +460,19 @@ def _thread_sweep(motion, axis, angle, pose, measure, *, until=None):
             np.linalg.norm(motion.tcp()-position) < .004) else 0
         if stable >= 2:
             return
-    raise RuntimeError(f'Threading wrist turn did not converge: desired={angle}, actual={actual}')
+    raise GoalNotReached(f'Threading wrist turn did not converge: desired={angle}, actual={actual}')
 
 
 def _continuous_thread(env, motion, part, fixture, index=0):
-    import numpy as np
     from scipy.spatial.transform import Rotation
     rotation = lambda asset: _rotation(asset.data.root_quat_w[0])
     hand = lambda: _rotation(env.scene['ee_frame'].data.target_quat_w[0,0])
     bulb = env.task["source"]["scene"] == "bulb"
+    def complete():
+        if bulb:
+            return env.read_task_state()["bulbs_threaded_and_seated"][index]
+        return bool(env.upstream_scene.seated()[0, index])
+
     fixture_r = rotation(fixture)
     axis = fixture_r.apply([0.,0.,1.])
     # Retain the measured grasp band through each supported regrasp.
@@ -486,9 +481,9 @@ def _continuous_thread(env, motion, part, fixture, index=0):
     midpoint = ((left+right)/2)[0].cpu().numpy()
     grasp_local = rotation(part).inv().apply(midpoint-part.data.root_pos_w[0].cpu().numpy())
     begin = hand()
-    q = begin.as_quat()[[3,0,1,2]].tolist()
+    q = begin.as_quat(scalar_first=True).tolist()
     for cycle in range(20):
-        if bool(env.upstream_scene.seated()[0,index]):
+        if complete():
             break
         if cycle:
             point = part.data.root_pos_w[0].cpu().numpy()+rotation(part).apply(grasp_local)
@@ -512,8 +507,8 @@ def _continuous_thread(env, motion, part, fixture, index=0):
             p = origin+axis*(.002/(2*math.pi))*angle
             return p+r.apply(relative_p), r*relative_r
         _thread_sweep(motion, axis, -math.pi, pose, lambda: rotation(part),
-            until=lambda: bool(env.upstream_scene.seated()[0,index]))
-        if bool(env.upstream_scene.seated()[0,index]):
+            until=complete)
+        if complete():
             break
         if bulb:
             motion.grip(1.)
@@ -533,9 +528,8 @@ def _continuous_thread(env, motion, part, fixture, index=0):
             total += 2*math.pi
         _thread_sweep(motion, axis, total,
               lambda a: (tcp, Rotation.from_rotvec(axis*a)*start), lambda: hand())
-        print('[THREAD]', cycle, env.task_result, flush=True)
-    if not bool(env.upstream_scene.seated()[0,index]):
-        raise RuntimeError('Continuous wrist cycles did not physically seat the part')
+    if not complete():
+        raise GoalNotReached('Continuous wrist cycles did not physically seat the part')
     motion.grip(1.)
     if bulb:
         motion.move(motion.tcp()+[0.,0.,.1])
@@ -581,7 +575,6 @@ def _thread(env, motion):
 
 def _gripper_collision_corners(cfg):
     """Read the hand, fingers and GSmini support clearance in the TCP frame."""
-    import itertools
     import numpy as np
     from scipy.spatial.transform import Rotation
     from pxr import Usd, UsdGeom, UsdPhysics
@@ -598,7 +591,7 @@ def _gripper_collision_corners(cfg):
                     and UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Get() is not False):
                 box = cache.ComputeRelativeBound(prim, hand).ComputeAlignedRange()
                 if not box.IsEmpty():
-                    corners.extend(itertools.product(*zip(box.GetMin(), box.GetMax())))
+                    corners.extend(bounds_corners((box.GetMin(), box.GetMax())))
     if not corners:
         raise RuntimeError("No GSmini collision geometry for table clearance")
     offset = cfg.scene.ee_frame.target_frames[0].offset
@@ -653,16 +646,16 @@ def _coffee(env, motion):
     def machine(offset):
         return origin + np.asarray([cfg.cm_pos[0], cfg.cm_pos[1], cfg.surface_z]) + offset
     def take(asset):
-        p, q = _site_grasp(next(s for s in scene.grasp_sites() if s[1] is asset))
         if asset is scene.cup:
             # Pinch the cup's inner wall against its handle's outer arc.
             # The 6 mm wall alone is thinner than the closed GSmini pad gap.
             body = _rotation(asset.data.root_quat_w[0])
             p = asset.data.root_pos_w[0].cpu().numpy()+body.apply([0., .062, .016])
-            rotation = (body*Rotation.from_euler("x", 155., degrees=True)).as_quat()
-            q = [rotation[3], *rotation[:3]]
+            q = (body*Rotation.from_euler("x", 155., degrees=True)).as_quat(scalar_first=True).tolist()
+        else:
+            p, q = _site_grasp(next(s for s in scene.grasp_sites() if s[1] is asset))
         tcp = motion.pinch_point(p, q)
-        hand = Rotation.from_quat([*q[1:], q[0]])
+        hand = Rotation.from_quat(q, scalar_first=True)
         # The pod's low grip band must clear the serving tray.
         floor = float(scene.env_origins[0, 2])+cfg.surface_z+cfg.tray_h
         minimum = floor-hand.apply(motion.gripper_corners)[:, 2].min()+.002
@@ -675,7 +668,7 @@ def _coffee(env, motion):
         motion.grip(1.)
         motion.planned(p+[0., 0., .05], q)
         p = motion.pinch_point(p, q)
-        hand = Rotation.from_quat([*q[1:], q[0]])
+        hand = Rotation.from_quat(q, scalar_first=True)
         top = float(scene.cover.data.root_pos_w[0, 2])+cfg.cover_z[1]
         p[2] = max(p[2], top-hand.apply(motion.gripper_corners)[:, 2].min()+.002)
         motion.move(p, q)
@@ -692,8 +685,8 @@ def _coffee(env, motion):
     hand_q = env.scene["ee_frame"].data.target_quat_w[0, 0].cpu().tolist()
     target = motion.tcp()+[0., -.10, 0.]
     floor = cfg.surface_z+float(scene.env_origins[0, 2])
-    hand=Rotation.from_quat([*hand_q[1:],hand_q[0]])
-    clearance=-float(hand.apply(_gripper_collision_corners(env.cfg))[:,2].min())+.01
+    hand=Rotation.from_quat(hand_q, scalar_first=True)
+    clearance=-float(hand.apply(motion.gripper_corners)[:,2].min())+.01
     target[2] = max(target[2], floor+cfg.cover_z[1]+clearance)
     motion.move(target, hand_q, seconds=5.)
     if not bool(scene.cover_open()[0]):
@@ -702,9 +695,9 @@ def _coffee(env, motion):
     # Keep the full hand above the opening while gravity seats the pod.
     target = machine([*cfg.pocket_off, cfg.pocket_floor_z+cfg.pod_h/2+.002])
     tcp, q = motion.body_target(scene.pod, target, [1., 0., 0., 0.])
-    hand = Rotation.from_quat([*q[1:], q[0]])
+    hand = Rotation.from_quat(q, scalar_first=True)
     top = origin[2]+cfg.surface_z+cfg.cover_z[1]
-    target[2] += max(0., top-hand.apply(_gripper_collision_corners(env.cfg))[:, 2].min()+.02-tcp[2])
+    target[2] += max(0., top-hand.apply(motion.gripper_corners)[:, 2].min()+.02-tcp[2])
     motion.place(scene.pod, target, approach_height=0.)
     motion.wait(scene.pod_seated, "pod seated")
     cover(False)
@@ -754,20 +747,22 @@ def _push_shapes(env, motion):
                     [scene.cfg.piece_scale*.028, 0., 0.])
             quaternion = _nearest_grasp_quaternion(quaternion,
                 env.scene["ee_frame"].data.target_quat_w[0, 0].cpu().tolist())
-            hand = Rotation.from_quat([*quaternion[1:], quaternion[0]])
+            hand = Rotation.from_quat(quaternion, scalar_first=True)
             point = motion.pinch_point(point, quaternion)
-            point[2] = max(point[2], floor-hand.apply(_gripper_collision_corners(env.cfg))[:, 2].min()+.008)
+            point[2] = max(point[2], floor-hand.apply(motion.gripper_corners)[:, 2].min()+.008)
             motion.planned(point+[0., 0., .06], quaternion)
             motion.move(point, quaternion, seconds=4., tolerance=.001)
             motion.close_on(asset)
             motion.phase("actuate")
-            target = asset.data.root_pos_w[0].cpu().numpy().copy()
-            target[2] = scene.cfg.slide_z+float(scene.env_origins[0, 2])
             pad = scene.pads[name]
+            goal = pad.data.root_pos_w[0].cpu().numpy().copy()
+            target = asset.data.root_pos_w[0].cpu().numpy().copy()
+            # Align across the lane before the leading edge reaches its recess.
+            target[0] = goal[0]
+            target[2] = scene.cfg.slide_z+float(scene.env_origins[0, 2])
             q = pad.data.root_quat_w[0].cpu().tolist()
             tcp, hand_q = motion.body_target(asset, target, q)
             motion.move(tcp, hand_q, seconds=4., tolerance=.004)
-            goal = pad.data.root_pos_w[0].cpu().numpy().copy()
             for _ in range(40):
                 current = asset.data.root_pos_w[0].cpu().numpy().copy()
                 delta = goal-current
@@ -778,8 +773,8 @@ def _push_shapes(env, motion):
                 target = current + delta*min(1., .008/distance)
                 target[2] = scene.cfg.slide_z+float(scene.env_origins[0, 2])
                 tcp, hand_q = motion.body_target(asset, target, q)
-                hand = Rotation.from_quat([*hand_q[1:], hand_q[0]])
-                tcp[2] = max(tcp[2], floor-hand.apply(_gripper_collision_corners(env.cfg))[:, 2].min()+.008)
+                hand = Rotation.from_quat(hand_q, scalar_first=True)
+                tcp[2] = max(tcp[2], floor-hand.apply(motion.gripper_corners)[:, 2].min()+.008)
                 motion.move(tcp, hand_q, seconds=2., tolerance=.004)
             robot = env.scene["robot"]
             ids, _ = robot.find_joints(env.cfg.actions.gripper_action.joint_names)
@@ -799,12 +794,8 @@ def _push_shapes(env, motion):
 
 def wait_for_goal(motion, *, seconds=3.):
     """Allow released objects to settle and earn the existing stability window."""
-    for _ in range(math.ceil(seconds / motion.env.step_dt)):
-        if motion.env.task_result["success"]:
-            return dict(motion.env.task_result)
-        motion.step()
-    if not motion.env.task_result["success"]:
-        raise RuntimeError(f"Extra scene goal unverified: {motion.env.task_result}")
+    if not _step_until(motion, lambda: motion.env.task_result["success"], seconds):
+        raise GoalNotReached(f"Extra scene goal unverified: {motion.env.task_result}")
     return dict(motion.env.task_result)
 
 
@@ -813,14 +804,14 @@ EXPERTS = {"stack_blocks": _blocks, "classify_objects": _blocks,
            "coffee": _coffee, "push_shapes": _push_shapes}
 
 
-def execute(env, app, *, on_step=None):
+def execute(env, app):
     """Run implemented physical experts; unknown mechanisms fail explicitly."""
     kind = env.task["source"]["scene"]
     if kind not in EXPERTS:
         raise NotImplementedError(f"Extra scene {kind}: physical GSmini expert is not implemented")
     previous_observer = env.step_observer
     try:
-        motion = RobotMotion(env, app, on_step if on_step is not None else previous_observer)
+        motion = RobotMotion(env, app, previous_observer)
         if kind!="coffee":
             motion.hold(.2 if kind in {"stack_blocks","bulb"} else 1.)
         EXPERTS[kind](env, motion)
@@ -830,31 +821,19 @@ def execute(env, app, *, on_step=None):
         env.step_observer = previous_observer
 
 
-def run(app, seed, output: Path, task_id, *, session=None):
-    if session is not None:
-        raise ValueError("Extra scene uses a fresh TacMind Franka + GSmini environment per episode")
-    from benchmark.catalog import get_task, is_extra_scene
-    from benchmark.expert.capabilities import supported_task_ids
-
-    task = get_task("tac_extra", task_id)
-    if not is_extra_scene(task):
-        raise ValueError(f"Extra scene Expert does not handle mechanism task {task_id}")
-    if task_id not in supported_task_ids("extra", "gsmini"):
-        raise ValueError(f"Expert unavailable for Extra scene task {task_id}")
+def run(app, seed, output: Path, task):
+    task_id = task["task_id"]
     from benchmark.tasks.extra.scenes import ExtraSceneEnvironment
-    from benchmark.backends.gsmini.recording import _prepare_output_path, _start_episode, _finish_episode
+    from benchmark.backends.gsmini.recording import _start_episode
     from benchmark.backends.gsmini.execution import configure_shutdown
-    _prepare_output_path(output)
     with ExitStack() as resources:
-        env = ExtraSceneEnvironment(task_id, seed=seed)
+        env = ExtraSceneEnvironment(task, seed=seed)
         resources.callback(env.close)
         configure_shutdown(env)
         env.expert_phase = 0
         stage_names = tuple(env.read_task_state()["stages"])
         def record_expert(episode):
             import torch
-            from benchmark.backends.gsmini.recording import _record_tactile_observations
-            _record_tactile_observations(env, episode)
             episode.add("extra_scene/phase", torch.tensor(env.expert_phase))
             state = env.read_task_state()
             episode.add("extra_scene/score", torch.tensor(state["score"]))
@@ -870,37 +849,24 @@ def run(app, seed, output: Path, task_id, *, session=None):
             if task["source"]["scene"] == "push_shapes":
                 episode.add("extra_scene/board_bottom_z", env.board_height_history.clone())
                 episode.add("extra_scene/board_physics_steps", env.board_step_history.clone())
-        env.record_tactile = record_expert
-        staged = _start_episode(resources, env, output, "tac_extra", task_id, seed,
-            {"task_definition": env.task, "expert_object_pose_writes_during_episode": 0,
+        env.record_task_observations = record_expert
+        _start_episode(resources, env, output, "tac_extra", seed,
+            {"expert_object_pose_writes_during_episode": 0,
              "expert_phases": PHASES, "expert_stage_names": stage_names,
              "expert_target_source": "live simulator geometry; physical robot actions only"}, task=env.task)
         try:
             result = execute(env, app)
         except Exception:
-            import os
             import traceback
-            from uuid import uuid4
             from benchmark.io import write_json
-            from benchmark.backends.gsmini.recording import _flush_episode
             from benchmark.tasks.extra.scenes import state_snapshot
-            failure = output.with_name(output.name + ".failed." + uuid4().hex[:8])
             diagnostic = {"task_id": task_id, "seed": seed, "error": traceback.format_exc(),
                 "expert_phase": PHASES[env.expert_phase],
                 "robot_joint_pos": env.scene["robot"].data.joint_pos[0].cpu().tolist(),
                 "tcp_world": env.scene["ee_frame"].data.target_pos_w[0,0].cpu().tolist(),
                 "physical_state": state_snapshot(env),
                 "task_result": env.task_result}
-            try:
-                _flush_episode(env)
-                env.handler.end_episode(success=False)
-                env.handler.close()
-                os.link(staged, failure)
-                diagnostic["failed_recording"] = str(failure)
-            except Exception:
-                diagnostic["recording_error"] = traceback.format_exc()
-            write_json(failure.with_suffix(failure.suffix + ".json"), diagnostic)
-            print("EXTRA_SCENE_EXPERT_FAILURE", failure, flush=True)
+            write_json(output.with_suffix(".failure.json"), diagnostic)
+            print("EXTRA_SCENE_EXPERT_FAILURE", output, flush=True)
             raise
-        _finish_episode(env, output, staged)
         return result

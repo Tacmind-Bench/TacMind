@@ -422,7 +422,7 @@ W&B 是可选功能，只有传入项目名称时才会启用。OpenDM 已包含
 
 ## DM05 SFT 与自定义数据微调
 
-建议先使用内置 demo 数据和 `playground/dm05_sft_demo.py` 跑通一次完整的 DM05 SFT 流程，熟悉数据格式、归一化统计、训练、推理和服务验证后，再替换为自己的机器人数据进行 SFT。参考 [DM05 SFT 与验证指南](docs/zh/dm05_finetuning.md)。DM05-MEM 的 demo SFT 入口为 `playground/dm05_mem_sft_demo.py`，参考 [DM05-MEM SFT 与验证指南](docs/zh/dm05_mem_sft.md)。
+可以先下载上游示例数据，用 `playground/dm05_sft_demo.py` 跑通 DM05 SFT，再替换为自己的机器人数据。下载、训练和推理验证步骤见 [DM05 SFT 与验证指南](docs/zh/dm05_finetuning.md)。DM05-MEM 的示例入口为 `playground/dm05_mem_sft_demo.py`，见 [DM05-MEM SFT 与验证指南](docs/zh/dm05_mem_sft.md)。
 
 ## Benchmark 微调参考流程
 

@@ -1,6 +1,7 @@
 """Compute normalization from the same action-transformed dataset used in training."""
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from loguru import logger
 from torch.utils.data import DataLoader, Dataset
@@ -103,5 +104,8 @@ def compute_norm_stats(
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(output)
+    with TemporaryDirectory(dir=output_path.parent, prefix=".norm-stats-") as directory:
+        staged = Path(directory) / output_path.name
+        staged.write_text(output)
+        staged.replace(output_path)
     logger.info(f"Saved norm stats to {output_path}")
