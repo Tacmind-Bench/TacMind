@@ -1,6 +1,6 @@
 <h1 align="center"><img src="docs/media/tacmind.svg" width="28" height="28" alt=""> TacMind</h1>
 
-<p align="center"><b>面向机器人操作的触觉交互状态评测与建模</b></p>
+<p align="center"><b>面向机器人操作的触觉交互评测与建模</b></p>
 
 <p align="center">
   Jiaxin Shi<sup>1,4</sup> · Zibin Wu<sup>2,4</sup> · Yichi Zhang<sup>3,4</sup> · Jianghua Duan<sup>4</sup> · Siyu Zhu<sup>5</sup> · Weihao Yuan<sup>4,6</sup>
@@ -22,15 +22,32 @@
 <p align="center"><a href="README.md">English</a> · 简体中文</p>
 
 <p align="center">
-  <a href="#benchmark">Benchmark</a> · <a href="#installation">安装</a> · <a href="#policy-evaluation">评测</a> · <a href="#data">数据</a> · <a href="#train">训练</a> · <a href="#news">动态</a> · <a href="#citation">引用</a>
+  <a href="#news">动态</a> · <a href="#todo">TODO</a> · <a href="#highlights">亮点</a> · <a href="#benchmark">Benchmark</a> · <a href="#installation">安装</a> · <a href="#policy-evaluation">评测</a> · <a href="#data">数据</a> · <a href="#train">训练</a> · <a href="#citation">引用</a>
 </p>
 
+<a id="news"></a>
+## 📢 项目动态
+
+- **2026-12-01** · 论文和榜单成绩已更新。[arXiv v2](https://arxiv.org/abs/2611.00455v2) · [🏆 完整榜单](https://tacmind-bench.github.io/#leaderboard)
+- **2026-11-24** · 修复了数据采集、训练和评估流程中的缺陷，以及部分任务中物体穿模等仿真问题。
+- **2026-10-30** · 宣布将分阶段开源 TacMind-Bench。
+
+<a id="todo"></a>
+## 📋 TODO
+
+- 扩展对更多触觉传感器的支持。
+- 增加以触觉交互为核心的任务。
+
 <a id="benchmark"></a>
-## <img src="docs/media/icon-benchmark.svg" width="20" height="20" alt=""> TacMind-Bench
+## 🦾 TacMind-Bench
 
 TacMind-Bench 提供 28 项 Standard 和 100 项 Extra 触觉操作任务，支持 GelSight Mini（GSmini）和 Daimon 两种触觉传感器。
 
-### 亮点
+[🎬 演示](https://tacmind-bench.github.io/#demo) · [🏆 排行榜](https://tacmind-bench.github.io/#leaderboard)
+
+<a id="highlights"></a>
+<a id="亮点"></a>
+### 🔥 亮点
 
 - **丰富的任务与接触行为。** 任务涵盖精密操作、触觉辨识和动态交互，涉及 11 类接触行为。部分任务明确约束接触方式和时序。Standard 示范包含两种传感器的记录。
 - **受控评测。** Standard 任务支持光照、相机视角和物体尺寸共 12 种扰动。在相同的留出种子下比较，可以分析各项变化对策略的影响。
@@ -38,7 +55,7 @@ TacMind-Bench 提供 28 项 Standard 和 100 项 Extra 触觉操作任务，支�
 
 <a id="usage-guide"></a>
 <a id="installation"></a>
-## <img src="docs/media/icon-install.svg" width="20" height="20" alt=""> 安装环境与资产
+## 🛠️ 安装环境与资产
 
 使用 Linux x86_64、Conda 和 Git LFS。采集和评估还需兼容 Isaac 的 GPU。
 从仓库根目录运行命令。
@@ -154,7 +171,7 @@ tacmind assets import --source data/downloads/tacmind-assets
 启动场景前先完成资产导入。替换已有资产时，先移开原文件再导入。
 
 <a id="policy-evaluation"></a>
-## <img src="docs/media/icon-evaluate.svg" width="20" height="20" alt=""> 用已有 checkpoint 评测
+## 🧪 用已有 checkpoint 评测
 
 使用手头已有的完整 checkpoint，或按[训练指南](#train)在本地生成。复制 checkpoint 时，保留含数据来源信息的 `train_config.json`、模型配置、权重和归一化文件。
 
@@ -209,7 +226,7 @@ policy/TacMind-0/.venv-inference/bin/python -m pip install --no-deps -e policy/T
 在仿真终端运行评测时，加上 `--policy-python "$PWD/policy/TacMind-0/.venv-inference/bin/python"`。
 
 <a id="data"></a>
-## <img src="docs/media/icon-data.svg" width="20" height="20" alt=""> 获取和转换示范
+## 📦 获取和转换示范
 
 **下载。** 从 [Hugging Face](https://huggingface.co/datasets/JiaxinShi/TacMind-Bench/tree/main/releases/gsmini/hdf5)或 [ModelScope](https://modelscope.cn/datasets/shijiaxin/TacMind-Bench)下载 GSmini Standard 任务的 `collection.json` 和 HDF5 tar 分片。按任务目录中的 README 将分片解压到 `collection.json` 所在目录。Precision 0 转换模板选取 100 条示范，需要全部十个分片。
 
@@ -244,27 +261,16 @@ tacmind learning convert --config tmp/convert_precision0.json
 <a id="train"></a>
 <a id="tacmind-0"></a>
 <a id="taclewm-pretraining"></a>
-## <img src="docs/media/icon-train.svg" width="20" height="20" alt=""> 训练策略
+## 📈 训练策略
 
 [训练指南](docs/training.zh-CN.md)包含 TacMind-0 的 [Tac-LeWM 预训练](docs/training.zh-CN.md#taclewm-pretraining)和目标任务训练，以及其他模型训练和 ACT/DP 断点恢复。
 
-## TODO
-
-- 扩展对更多触觉传感器的支持。
-- 增加以触觉交互为核心的任务。
-
-<a id="news"></a>
-## 项目动态
-
-- **2026-11-24** · 修复了数据采集、训练和评估流程中的缺陷，以及部分任务中物体穿模等仿真问题。
-- **2026-10-30** · 宣布将分阶段开源 TacMind-Bench。
-
 <a id="citation"></a>
-## 引用
+## 📚 引用
 
 ```bibtex
 @misc{shi2026tacmindbenchmarkingmodelingtactile,
-      title={TacMind: Benchmarking and Modeling Tactile Interaction States for Robotic Manipulation},
+      title={TacMind: Benchmarking and Modeling Tactile Interaction for Robotic Manipulation},
       author={Jiaxin Shi and Zibin Wu and Yichi Zhang and Jianghua Duan and Siyu Zhu and Weihao Yuan},
       year={2026},
       eprint={2611.00455},

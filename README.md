@@ -1,6 +1,6 @@
 <h1 align="center"><img src="docs/media/tacmind.svg" width="28" height="28" alt=""> TacMind</h1>
 
-<p align="center"><b>Benchmarking and Modeling Tactile Interaction States<br>for Robotic Manipulation</b></p>
+<p align="center"><b>Benchmarking and Modeling Tactile Interaction<br>for Robotic Manipulation</b></p>
 
 <p align="center">
   Jiaxin Shi<sup>1,4</sup> · Zibin Wu<sup>2,4</sup> · Yichi Zhang<sup>3,4</sup> · Jianghua Duan<sup>4</sup> · Siyu Zhu<sup>5</sup> · Weihao Yuan<sup>4,6</sup>
@@ -22,15 +22,31 @@
 <p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
-  <a href="#benchmark">Benchmark</a> · <a href="#installation">Install</a> · <a href="#policy-evaluation">Evaluate</a> · <a href="#data">Data</a> · <a href="#train">Train</a> · <a href="#news">News</a> · <a href="#citation">Citation</a>
+  <a href="#news">News</a> · <a href="#todo">TODO</a> · <a href="#highlights">Highlights</a> · <a href="#benchmark">Benchmark</a> · <a href="#installation">Install</a> · <a href="#policy-evaluation">Evaluate</a> · <a href="#data">Data</a> · <a href="#train">Train</a> · <a href="#citation">Citation</a>
 </p>
 
+<a id="news"></a>
+## 📢 News
+
+- **2026-12-01** · Updated the paper and leaderboard scores. [arXiv v2](https://arxiv.org/abs/2611.00455v2) · [🏆 Full leaderboard](https://tacmind-bench.github.io/#leaderboard)
+- **2026-11-24** · Fixed bugs in data collection, training, and evaluation, and addressed object interpenetration and other simulation issues in some tasks.
+- **2026-10-30** · Announced plans to open-source TacMind-Bench in stages.
+
+<a id="todo"></a>
+## 📋 TODO
+
+- Extend support to additional tactile sensors.
+- Add more tasks centered on tactile interaction.
+
 <a id="benchmark"></a>
-## <img src="docs/media/icon-benchmark.svg" width="20" height="20" alt=""> TacMind-Bench
+## 🦾 TacMind-Bench
 
 TacMind-Bench provides 28 Standard and 100 Extra tactile manipulation tasks and supports GelSight Mini (GSmini) and Daimon tactile sensors.
 
-### Highlights
+[🎬 Demo](https://tacmind-bench.github.io/#demo) · [🏆 Leaderboard](https://tacmind-bench.github.io/#leaderboard)
+
+<a id="highlights"></a>
+### 🔥 Highlights
 
 - **Broad task coverage.** The tasks span 11 contact behaviors across precision manipulation, tactile recognition, and dynamic interaction. Selected tasks specify how and when contact must occur. Standard demonstrations include recordings from both sensor types.
 - **Controlled evaluation.** Standard tasks support 12 perturbations of lighting, camera viewpoint, and object scale. Using the same held-out seeds helps isolate the effect of each change.
@@ -38,7 +54,7 @@ TacMind-Bench provides 28 Standard and 100 Extra tactile manipulation tasks and 
 
 <a id="usage-guide"></a>
 <a id="installation"></a>
-## <img src="docs/media/icon-install.svg" width="20" height="20" alt=""> Install the environment and assets
+## 🛠️ Install the environment and assets
 
 Use Linux x86_64, Conda and Git LFS. Collection and evaluation also need an
 Isaac-compatible GPU. Run commands from the repository root.
@@ -155,7 +171,7 @@ tacmind assets import --source data/downloads/tacmind-assets
 Complete the asset import before starting scenes. To replace an existing asset, move it aside before importing.
 
 <a id="policy-evaluation"></a>
-## <img src="docs/media/icon-evaluate.svg" width="20" height="20" alt=""> Evaluate an existing checkpoint
+## 🧪 Evaluate an existing checkpoint
 
 Use a complete checkpoint you already have or [train one locally](#train). Keep `train_config.json` with its saved dataset provenance, the model configuration, weights and normalization files.
 
@@ -210,7 +226,7 @@ policy/TacMind-0/.venv-inference/bin/python -m pip install --no-deps -e policy/T
 Run evaluation from the simulation terminal with `--policy-python "$PWD/policy/TacMind-0/.venv-inference/bin/python"`.
 
 <a id="data"></a>
-## <img src="docs/media/icon-data.svg" width="20" height="20" alt=""> Get and convert demonstrations
+## 📦 Get and convert demonstrations
 
 **Download.** Get a GSmini Standard task's `collection.json` and its HDF5 tar shards from [Hugging Face](https://huggingface.co/datasets/JiaxinShi/TacMind-Bench/tree/main/releases/gsmini/hdf5) or [ModelScope](https://modelscope.cn/datasets/shijiaxin/TacMind-Bench). Extract the shards into the directory containing `collection.json`, following the task's README. The Precision 0 conversion template selects 100 episodes and requires all ten shards.
 
@@ -244,27 +260,16 @@ tacmind learning convert --config tmp/convert_precision0.json
 <a id="train"></a>
 <a id="tacmind-0"></a>
 <a id="taclewm-pretraining"></a>
-## <img src="docs/media/icon-train.svg" width="20" height="20" alt=""> Train a policy
+## 📈 Train a policy
 
 The [training guide](docs/training.md) covers TacMind-0's [Tac-LeWM pretraining](docs/training.md#taclewm-pretraining) and target-task training, plus baseline training and ACT/DP checkpoint resumption.
 
-## TODO
-
-- Extend support to additional tactile sensors.
-- Add more tasks centered on tactile interaction.
-
-<a id="news"></a>
-## News
-
-- **2026-11-24** · Fixed bugs in data collection, training, and evaluation, and addressed object interpenetration and other simulation issues in some tasks.
-- **2026-10-30** · Announced plans to open-source TacMind-Bench in stages.
-
 <a id="citation"></a>
-## Citation
+## 📚 Citation
 
 ```bibtex
 @misc{shi2026tacmindbenchmarkingmodelingtactile,
-      title={TacMind: Benchmarking and Modeling Tactile Interaction States for Robotic Manipulation},
+      title={TacMind: Benchmarking and Modeling Tactile Interaction for Robotic Manipulation},
       author={Jiaxin Shi and Zibin Wu and Yichi Zhang and Jianghua Duan and Siyu Zhu and Weihao Yuan},
       year={2026},
       eprint={2611.00455},
